@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Sourcing Desk",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Reverse-recruiter sourcing cockpit: client profiles, automatic LinkedIn sweep, scores that predict each client's GPT, and the vetting loop.",
   "minimum_chrome_version": "116",
   "permissions": ["storage", "unlimitedStorage", "sidePanel", "scripting", "tabs", "alarms", "clipboardRead", "clipboardWrite"],

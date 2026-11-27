@@ -8,7 +8,7 @@ import { newClient } from '../extension/lib/store.js';
 import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals } from '../extension/lib/gptmodel.js';
 import { applyParts } from '../extension/lib/apply.js';
 import { snapshot } from '../extension/lib/sync.js';
-import { startSweep, sweepStep, pace } from '../extension/lib/sweep.js';
+import { startSweep, sweepStep, sweepSummary, pace } from '../extension/lib/sweep.js';
 
 let n = 0;
 const test = async (name, fn) => { await fn(); n++; console.log('ok  ' + name); };
@@ -321,22 +321,52 @@ await test('sweep reads every search first, then opens the strongest roles', asy
     },
     scripting: { executeScript: async ({ func }) => [{ result: func.name === 'extractCards' ? { cards: pages[page], signedOut: false, place: 'United States' } : null }] },
   };
+  // A role queued earlier without a description, whose posting has since been taken down.
+  const gone = { id: 'old1', jid: 'J1', title: 'Product Owner', company: 'Gone Ltd', location: 'Dallas, TX', url: 'https://www.linkedin.com/jobs/view/777/',
+    postedText: '', description: '', capturedAt: Date.now(), status: 'maybe', screen: { score: 50, verdict: 'borderline', reasons: [] } };
+  sweeper.jobs.push(gone);
+  sweeper.seq = 2;
+  // LinkedIn's public endpoint, as measured: it refuses requests that overlap or come in a burst.
+  // Here it refuses the first request for every id ending in 5, and any request that overlaps another.
+  const asked = {};
+  let inFlight = 0, overlapped = false;
   const realFetch = globalThis.fetch;
-  globalThis.fetch = async () => ({ ok: true, text: async () => `<div class="show-more-less-html__markup">${longJd} ${longJd}</div>` });
+  globalThis.fetch = async (u) => {
+    const id = String(u).split('/').pop();
+    asked[id] = (asked[id] || 0) + 1;
+    if (++inFlight > 1) overlapped = true;
+    await new Promise((r) => setTimeout(r, 1));
+    inFlight--;
+    if (id === '777') return { ok: true, status: 200, text: async () => '<p>No longer accepting applications</p>' };
+    if (id.endsWith('5') && asked[id] === 1) return { ok: false, status: 429, text: async () => '' };
+    return { ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${longJd} ${longJd}</div>` };
+  };
   try {
     assert.equal(startSweep(sweeper).searchesTotal, 3);
+    assert.deepEqual(sweeper.sweep.repair, ['old1']);
     for (let i = 0; i < 20 && sweeper.sweep.status === 'running'; i++) await sweepStep(sweeper, 5000);
   } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
   const sw = sweeper.sweep;
+  const found = sweeper.jobs.filter((j) => j.source === 'sweep');
   assert.equal(sw.status, 'done', sw.note);
   assert.equal(sw.seen, 63);
   assert.equal(sw.opened, 40, 'one sweep opens 40 job pages at most');
-  assert.equal(sweeper.jobs.length, 40);
-  const titles = sweeper.jobs.map((j) => j.title);
+  assert.equal(found.length, 40);
+  const titles = found.map((j) => j.title);
   assert.ok(titles.slice(0, 30).every((t) => t === 'Senior Product Manager'), 'core titles from the second search are opened before weaker ones from the first');
   assert.ok(!titles.includes('Product Marketing Intern'));
-  assert.ok(sweeper.jobs.every((j) => j.description.length > 300 && j.screen.gpt && j.source === 'sweep'));
   assert.equal(sw.skipped, 63 - 40);
+  // Descriptions: one request at a time, and a refused request is retried instead of lost.
+  assert.equal(overlapped, false, 'public copies must never be requested at the same time');
+  assert.equal(sw.refused, 4);
+  assert.ok(sw.gap > 500, 'after a refusal the rest of the sweep leaves a longer gap');
+  assert.ok(found.every((j) => j.description.length > 300 && j.screen.gpt), 'every role still gets its description, including the four that were refused once');
+  // The posting that is gone: tried once, counted, and dropped from repairs after a second miss.
+  assert.deepEqual([gone.description, gone.repairTries, sw.repairTried, sw.repaired], ['', 1, 1, 0]);
+  const summary = sweepSummary(sweeper);
+  assert.deepEqual([summary.requests_linkedin_refused, summary.descriptions_repair_attempted, summary.job_pages_read], [4, 1, 40]);
+  gone.repairTries = 2;
+  assert.deepEqual(startSweep(sweeper).repair, []);
 });
 
 console.log(`\n${n} test groups passed`);

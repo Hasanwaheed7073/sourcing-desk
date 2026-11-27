@@ -32,7 +32,9 @@ export function startSweep(c) {
   c.sweep = queue.length
     ? { status: 'running', startedAt: Date.now(), queue, pending: [], searchesTotal: queue.length, seen: 0, added: 0, skipped: 0, opened: 0, repaired: 0, note: '',
       // Jobs already waiting in the queue without a usable description get it fetched first.
-      repair: c.jobs.filter((j) => ['captured', 'sent', 'maybe'].includes(j.status) && j.capturedAt > Date.now() - 3 * 864e5 && linkedInId(j.url) && badDescription(j.description)).map((j) => j.id).slice(0, 45) }
+      // A posting that gave nothing on two earlier sweeps has usually been taken down, so it is left alone.
+      repair: c.jobs.filter((j) => ['captured', 'sent', 'maybe'].includes(j.status) && j.capturedAt > Date.now() - 3 * 864e5 && linkedInId(j.url)
+        && badDescription(j.description) && (j.repairTries || 0) < 2).map((j) => j.id).slice(0, 45) }
     : { status: 'error', startedAt: Date.now(), finishedAt: Date.now(), queue: [], pending: [], seen: 0, added: 0, skipped: 0, opened: 0, note: 'This client has no search profile with titles yet.' };
   return c.sweep;
 }
@@ -106,38 +108,38 @@ export async function waitForJobPage() {
 const JUNK = /show match details|use ai to assess how you fit|people clicked apply|tailor my resume/i;
 export const badDescription = (d) => !d || d.length < 300 || JUNK.test(d);
 
-// The public copy of a LinkedIn posting, used when the signed-in page gives no description.
+// The public copy of a LinkedIn posting. `refused` is true when LinkedIn turned the request
+// away for arriving too fast (HTTP 429), which is worth another try; anything else is not.
 async function publicDescription(id) {
   try {
     const res = await fetch('https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/' + id, { credentials: 'omit', signal: AbortSignal.timeout(12000) });
-    if (!res.ok) return '';
+    if (res.status === 429 || res.status === 999) return { text: '', refused: true };
+    if (!res.ok) return { text: '', refused: false };
     const m = (await res.text()).match(/show-more-less-html__markup[^>]*>([\s\S]*?)<\/div>/);
-    if (!m) return '';
+    if (!m) return { text: '', refused: false };
     const ent = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ', '#39': "'" };
-    return m[1].replace(/<\s*(br|\/p|\/li|\/h\d)\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&(amp|lt|gt|quot|nbsp|#39);/g, (_, k) => ent[k])
-      .replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim().slice(0, 9000);
-  } catch { return ''; }
+    return { refused: false, text: m[1].replace(/<\s*(br|\/p|\/li|\/h\d)\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&(amp|lt|gt|quot|nbsp|#39);/g, (_, k) => ent[k])
+      .replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim().slice(0, 9000) };
+  } catch { return { text: '', refused: false }; }
 }
 
 const linkedInId = (url) => (String(url || '').match(/linkedin\.com\/jobs\/view\/(?:[^/]*-)?(\d+)/) || [])[1] || '';
 
-// Reading descriptions is where a sweep spends most of its time, so the public copies of the
-// next three roles are fetched together, a little apart. Returns how many came back empty.
-const ahead = new Map();
-async function fetchAhead(cards) {
-  const todo = cards.filter((c) => !ahead.has(c.id));
-  if (!todo.length) return 0;
-  await sleep(600 + Math.random() * 400);
-  await Promise.all(todo.map(async (c, i) => { await sleep(i * 400); ahead.set(c.id, await publicDescription(c.id)); }));
-  return todo.filter((c) => badDescription(ahead.get(c.id))).length;
-}
-
 // Returns a real description for one LinkedIn job, or none. The public copy is tried first:
 // it is one quick request and needs no tab. Only if that fails is the job page opened.
-async function readJob(tabId, id) {
-  let description;
-  if (ahead.has(id)) { description = ahead.get(id); ahead.delete(id); }
-  else { await sleep(500 + Math.random() * 700); description = await publicDescription(id); }
+// These requests go strictly one at a time. Measured on 2026-11-28: three within a second
+// had about half refused, while one every 1.2 seconds had none refused. A refused request
+// is retried after a pause, and the rest of the sweep leaves a longer gap.
+async function readJob(tabId, id, sw) {
+  await sleep((sw.gap || 500) + Math.random() * 700);
+  let got = await publicDescription(id);
+  for (let i = 0; got.refused && i < 2; i++) {
+    sw.refused = (sw.refused || 0) + 1;
+    sw.gap = Math.min(3000, (sw.gap || 500) + 700);
+    await sleep(4000 + i * 4000 + Math.random() * 1000);
+    got = await publicDescription(id);
+  }
+  let description = got.text;
   let page = null;
   if (badDescription(description)) {
     await go(tabId, `https://www.linkedin.com/jobs/view/${id}/`);
@@ -175,7 +177,6 @@ function finish(sw, note) {
   sw.note = note || '';
   sw.finishedAt = Date.now();
   sw.queue = []; sw.pending = []; sw.repair = [];
-  ahead.clear();
   if (sw.tabId != null) { chrome.tabs.remove(sw.tabId).catch(() => {}); sw.tabId = null; }
 }
 
@@ -190,13 +191,14 @@ export async function sweepStep(c, budgetMs = 40000) {
       if (sw.repair?.length) {
         const job = c.jobs.find((x) => x.id === sw.repair.shift());
         if (!job) continue;
-        const { page, description } = await readJob(tabId, linkedInId(job.url));
+        const { page, description } = await readJob(tabId, linkedInId(job.url), sw);
+        sw.repairTried = (sw.repairTried || 0) + 1;
         if (description) {
           job.description = description;
           if (!job.postedText && page?.postedText) { job.postedText = page.postedText; job.postedHours = parsePosted(page.postedText); }
           job.screen = screenJob(job, c);
           sw.repaired++;
-        }
+        } else job.repairTries = (job.repairTries || 0) + 1; // after two misses a later sweep stops trying
       } else if (sw.queue.length) {
         // Every result page is read before any job is opened, so the pages that do get
         // opened are the most promising of the whole sweep, not just of the first search.
@@ -228,10 +230,8 @@ export async function sweepStep(c, budgetMs = 40000) {
           sw.skipped += sw.pending.splice(MAX_OPENED).length; // one sweep opens the best 40 and no more
           continue;
         }
-        // If LinkedIn starts refusing the public copies, go back to one role at a time.
-        if (!sw.oneByOne && (await fetchAhead(sw.pending.slice(0, 3))) >= 2) sw.oneByOne = true;
         const card = sw.pending.shift();
-        const { page, description: desc } = await readJob(tabId, card.id);
+        const { page, description: desc } = await readJob(tabId, card.id, sw);
         sw.opened++;
         const j = {
           url: canonicalUrl(`https://www.linkedin.com/jobs/view/${card.id}/`),
@@ -264,7 +264,8 @@ export function sweepSummary(c) {
   return {
     status: sw.status, started: new Date(sw.startedAt).toISOString(), finished: sw.finishedAt ? new Date(sw.finishedAt).toISOString() : null,
     searches_left: sw.queue.length, job_pages_left_to_open: sw.pending.length,
-    results_seen: sw.seen, added_to_queue: sw.added, skipped: sw.skipped, descriptions_repaired: sw.repaired || 0,
-    descriptions_left_to_repair: sw.repair?.length || 0, note: sw.note || '',
+    results_seen: sw.seen, added_to_queue: sw.added, skipped: sw.skipped, job_pages_read: sw.opened || 0,
+    descriptions_repaired: sw.repaired || 0, descriptions_repair_attempted: sw.repairTried || 0,
+    descriptions_left_to_repair: sw.repair?.length || 0, requests_linkedin_refused: sw.refused || 0, note: sw.note || '',
   };
 }
