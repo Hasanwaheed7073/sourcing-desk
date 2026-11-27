@@ -321,11 +321,16 @@ await test('sweep reads every search first, then opens the strongest roles', asy
     },
     scripting: { executeScript: async ({ func }) => [{ result: func.name === 'extractCards' ? { cards: pages[page], signedOut: false, place: 'United States' } : null }] },
   };
-  // A role queued earlier without a description, whose posting has since been taken down.
-  const gone = { id: 'old1', jid: 'J1', title: 'Product Owner', company: 'Gone Ltd', location: 'Dallas, TX', url: 'https://www.linkedin.com/jobs/view/777/',
-    postedText: '', description: '', capturedAt: Date.now(), status: 'maybe', screen: { score: 50, verdict: 'borderline', reasons: [] } };
-  sweeper.jobs.push(gone);
-  sweeper.seq = 2;
+  // Jobs already in the list, as on a real day: one vetted earlier, then two that were queued
+  // without a description. One posting has since been taken down, the other can still be read.
+  // (The repair pass once silently did nothing unless the job to repair happened to be first.)
+  const old = (id, title, company, extra) => ({ id, jid: id.toUpperCase(), title, company, location: 'Dallas, TX', postedText: '', description: '', capturedAt: Date.now(),
+    status: 'captured', screen: { score: 50, verdict: 'borderline', reasons: [] }, ...extra });
+  const vetted = old('old0', 'Designer', 'Past Co', { url: 'https://example.com/0', description: 'x'.repeat(400), status: 'rejected' });
+  const gone = old('old1', 'Product Owner', 'Gone Ltd', { url: 'https://www.linkedin.com/jobs/view/777/', status: 'maybe' });
+  const fixable = old('old2', 'Senior Product Manager', 'Fixable Ltd', { url: 'https://www.linkedin.com/jobs/view/778/' });
+  sweeper.jobs.push(vetted, gone, fixable);
+  sweeper.seq = 4;
   // LinkedIn's public endpoint, as measured: it refuses requests that overlap or come in a burst.
   // Here it refuses the first request for every id ending in 5, and any request that overlaps another.
   const asked = {};
@@ -343,7 +348,7 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   };
   try {
     assert.equal(startSweep(sweeper).searchesTotal, 3);
-    assert.deepEqual(sweeper.sweep.repair, ['old1']);
+    assert.deepEqual(sweeper.sweep.repair, ['old1', 'old2']);
     for (let i = 0; i < 20 && sweeper.sweep.status === 'running'; i++) await sweepStep(sweeper, 5000);
   } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
   const sw = sweeper.sweep;
@@ -359,12 +364,16 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   // Descriptions: one request at a time, and a refused request is retried instead of lost.
   assert.equal(overlapped, false, 'public copies must never be requested at the same time');
   assert.equal(sw.refused, 4);
-  assert.ok(sw.gap > 500, 'after a refusal the rest of the sweep leaves a longer gap');
+  assert.ok(sw.gap > 900, 'after a refusal the rest of the sweep leaves a longer gap');
   assert.ok(found.every((j) => j.description.length > 300 && j.screen.gpt), 'every role still gets its description, including the four that were refused once');
-  // The posting that is gone: tried once, counted, and dropped from repairs after a second miss.
-  assert.deepEqual([gone.description, gone.repairTries, sw.repairTried, sw.repaired], ['', 1, 1, 0]);
+  // Repairs: the readable posting gets its description and a fresh score; the one that is gone
+  // is tried once, counted, and dropped from repairs after a second miss.
+  assert.ok(fixable.description.length > 300 && fixable.screen.gpt, 'a queued role without a description is repaired');
+  assert.deepEqual([gone.description, gone.repairTries, sw.repairTried, sw.repaired], ['', 1, 2, 1]);
+  assert.equal(vetted.description.length, 400);
   const summary = sweepSummary(sweeper);
-  assert.deepEqual([summary.requests_linkedin_refused, summary.descriptions_repair_attempted, summary.job_pages_read], [4, 1, 40]);
+  assert.deepEqual([summary.requests_linkedin_refused, summary.descriptions_repair_attempted, summary.descriptions_repaired, summary.job_pages_read], [4, 2, 1, 40]);
+  assert.deepEqual(startSweep(sweeper).repair, ['old1'], 'a second sweep tries the missing posting once more');
   gone.repairTries = 2;
   assert.deepEqual(startSweep(sweeper).repair, []);
 });

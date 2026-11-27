@@ -128,14 +128,14 @@ const linkedInId = (url) => (String(url || '').match(/linkedin\.com\/jobs\/view\
 // Returns a real description for one LinkedIn job, or none. The public copy is tried first:
 // it is one quick request and needs no tab. Only if that fails is the job page opened.
 // These requests go strictly one at a time. Measured on 2026-11-28: three within a second
-// had about half refused, while one every 1.2 seconds had none refused. A refused request
-// is retried after a pause, and the rest of the sweep leaves a longer gap.
+// had about half refused, while one roughly every 1.6 seconds had none refused. A refused
+// request is retried after a pause, and the rest of the sweep leaves a longer gap.
 async function readJob(tabId, id, sw) {
-  await sleep((sw.gap || 500) + Math.random() * 700);
+  await sleep((sw.gap || 900) + Math.random() * 700);
   let got = await publicDescription(id);
   for (let i = 0; got.refused && i < 2; i++) {
     sw.refused = (sw.refused || 0) + 1;
-    sw.gap = Math.min(3000, (sw.gap || 500) + 700);
+    sw.gap = Math.min(3000, (sw.gap || 900) + 700);
     await sleep(4000 + i * 4000 + Math.random() * 1000);
     got = await publicDescription(id);
   }
@@ -189,7 +189,9 @@ export async function sweepStep(c, budgetMs = 40000) {
     const tabId = await sweepTab(sw);
     while (Date.now() < until && sw.status === 'running') {
       if (sw.repair?.length) {
-        const job = c.jobs.find((x) => x.id === sw.repair.shift());
+        // Take the id first: shifting inside find() would use up the whole list on the first lookup.
+        const repairId = sw.repair.shift();
+        const job = c.jobs.find((x) => x.id === repairId);
         if (!job) continue;
         const { page, description } = await readJob(tabId, linkedInId(job.url), sw);
         sw.repairTried = (sw.repairTried || 0) + 1;
