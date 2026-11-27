@@ -1,0 +1,13 @@
+name = "sourcing-desk"
+main = "src/index.js"
+compatibility_date = "2025-09-01"
+
+# One Durable Object holds everything: client snapshots pushed by the extension
+# and the inbox of changes queued by the brain. No other resources to create.
+[[durable_objects.bindings]]
+name = "DESK"
+class_name = "Desk"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Desk"]
