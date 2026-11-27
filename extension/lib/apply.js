@@ -1,20 +1,43 @@
 // Applying changes to client data. Shared by the side panel (pasted replies, live sync)
 // and the background worker (sync while the panel is closed).
 import { normalizeProfile } from './profile.js';
-import { prescreen, parsePosted, canonicalUrl, findDuplicate } from './score.js';
+import { parsePosted, canonicalUrl, findDuplicate } from './score.js';
 import { syncOnce } from './sync.js';
 import { startSweep, sweepRunning } from './sweep.js';
+import { normalizeModel, screenJob, learn, rescore } from './gptmodel.js';
 
 const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : '');
 
-// Applies a profile, vetting verdicts and/or new searches to a client. Shared by pasted replies and brain commands.
-export function applyParts(c, parts) {
+// { "Industry": 12, "Level": "8 of 10" } -> { Industry: 12, Level: 8 }
+function factorPoints(v) {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const out = {};
+  for (const [k, x] of Object.entries(v)) {
+    const n = typeof x === 'number' ? x : Number((String(x).match(/-?\d+(?:\.\d+)?/) || [])[0]);
+    if (Number.isFinite(n)) out[String(k).slice(0, 60)] = n;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+// Applies a profile, a scoring model, vetting verdicts and/or new searches to a client. Shared by
+// pasted replies and brain commands. `by` says who gave the verdicts: 'gpt' (a pasted reply from
+// the client's GPT) or 'brain'. Only the GPT's own scores are used to tune the predictions.
+export function applyParts(c, parts, by = 'gpt') {
   const done = [];
   if (parts.profile) {
     c.profile = normalizeProfile(parts.profile);
     c.profileUpdatedAt = Date.now();
     if (c.profile.client_name && /^new client$/i.test(c.name)) c.name = c.profile.client_name;
+    rescore(c);
     done.push('search profile updated');
+  }
+  if (parts.model) {
+    c.model = normalizeModel(parts.model);
+    c.modelAt = Date.now();
+    delete c.calib; // a correction learned for the old rules does not carry over to new ones
+    learn(c);
+    rescore(c);
+    done.push(`scoring model saved (${c.model.factors.length} factors)`);
   }
   if (parts.vet) {
     let n = 0;
@@ -27,11 +50,20 @@ export function applyParts(c, parts) {
         score: Number(r.fit_score) || null,
         odds: String(r.interview_odds || '').toLowerCase(),
         reason: String(r.reason || ''), angle: String(r.resume_angle || ''), risks: String(r.risks || ''),
+        by, verdict: j.status === 'approved' ? 'apply' : j.status === 'maybe' ? 'maybe' : 'skip',
+        // What the extension expected before the verdict came in, kept for comparison.
+        predicted: j.screen?.gpt ? j.screen.score : null,
+        factors: factorPoints(r.factor_scores ?? r.factors),
       };
       j.vettedAt = Date.now();
       n++;
     }
     done.push(`${n} of ${parts.vet.length} verdicts applied`);
+    if (n && c.model && by === 'gpt') {
+      const cal = learn(c);
+      rescore(c);
+      if (cal?.n >= 3) done.push(`predictions are off by ${cal.mae} points on average over ${cal.n} checked`);
+    }
   }
   if (parts.searches) {
     let n = 0;
@@ -54,7 +86,7 @@ export function applyCommand(S, m) {
   const who = c.name + ': ';
   if (m.type === 'profile') return who + applyParts(c, { profile: m.payload }).join(', ');
   if (m.type === 'searches') return who + applyParts(c, { searches: m.payload }).join(', ');
-  if (m.type === 'verdicts') return who + applyParts(c, { vet: m.payload }).join(', ');
+  if (m.type === 'verdicts') return who + applyParts(c, { vet: m.payload }, 'brain').join(', ');
   if (m.type === 'directive') { c.directive = { text: String(m.payload), at: m.at || Date.now() }; return who + 'new directive'; }
   // Reload the extension from disk once this sync has been saved (picks up new code).
   if (m.type === 'reload') { S.sync.reloadWanted = true; return 'reloading the extension'; }
@@ -78,7 +110,7 @@ export function applyCommand(S, m) {
       j.remote = /\bremote\b/i.test(j.location);
       if (findDuplicate(j, c.jobs)) continue;
       c.jobs.push({ ...j, id: 'j' + Date.now().toString(36) + n, jid: 'J' + c.seq++, applicants: '', searchId: null, source: 'brain',
-        capturedAt: Date.now(), screen: prescreen(j, c.profile), status: 'captured' });
+        capturedAt: Date.now(), screen: screenJob(j, c), status: 'captured' });
       n++;
     }
     return who + `${n} job${n === 1 ? '' : 's'} added to the queue`;

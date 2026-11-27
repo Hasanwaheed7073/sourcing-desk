@@ -6,9 +6,9 @@ const ABBR = { sr: 'senior', jr: 'junior', mgr: 'manager', vp: 'vice president',
 export const norm = (s) => String(s || '').toLowerCase().replace(/&/g, ' and ')
   .replace(/[^a-z0-9+#]+/g, ' ').split(' ').filter(Boolean).map((w) => ABBR[w] || w).join(' ');
 
-const has = (hay, needle) => needle && (' ' + hay + ' ').includes(' ' + needle + ' ');
+export const has = (hay, needle) => needle && (' ' + hay + ' ').includes(' ' + needle + ' ');
 
-function titleHit(jobTitle, list) {
+export function titleHit(jobTitle, list) {
   const jt = norm(jobTitle);
   const set = new Set(jt.split(' '));
   return (list || []).find((t) => {
@@ -24,6 +24,38 @@ function level(text) {
   if (/ (senior|lead|staff|principal) /.test(t)) return 3;
   if (/ (intern|internship|graduate|entry|junior|apprentice|trainee) /.test(t)) return 1;
   return 2;
+}
+
+// What a posting says about visa sponsorship. "No" is tested first: "unable to sponsor" contains "able to sponsor".
+const NEG = "(?:unable|not able|cannot|can not|can't|will not|won't|does not|doesn't|do not|don't|are not|aren't|not in a position)";
+export const SPONSOR_NO = new RegExp([
+  NEG + '\\s+(?:be\\s+)?(?:able\\s+)?(?:to\\s+)?(?:currently\\s+)?sponsor',
+  NEG + '\\s+(?:be\\s+)?(?:able\\s+)?(?:to\\s+)?(?:currently\\s+)?(?:provide|offer|support|consider|assist)[^.\\n]{0,60}?(?:sponsorship|visa)',
+  '\\bno\\s+(?:visa\\s+|work\\s+)?sponsorship',
+  'without\\s+(?:the\\s+need\\s+for\\s+|requiring\\s+|needing\\s+)?(?:visa\\s+|employer\\s+|company\\s+)?sponsorship',
+  "sponsorship\\s+(?:is\\s+|will\\s+)?(?:not|unavailable|isn't|won't)",
+  'not\\s+eligible\\s+for\\s+(?:visa\\s+)?sponsorship',
+].join('|'), 'i');
+export const SPONSOR_YES = new RegExp([
+  '(?:visa\\s+)?sponsorship\\s+(?:is\\s+|may\\s+be\\s+|can\\s+be\\s+|will\\s+be\\s+)?(?:available|offered|provided|considered|possible)',
+  '(?:will|can|able\\s+to|happy\\s+to|do)\\s+(?:offer\\s+|provide\\s+)?(?:visa\\s+)?sponsor',
+  'skilled\\s+worker\\s+(?:visa\\s+)?(?:sponsorship|route|licen[cs]e)',
+  'certificate\\s+of\\s+sponsorship', 'licen[cs]ed\\s+sponsor', 'h-?1b\\s+(?:sponsorship|transfer)',
+].join('|'), 'i');
+
+// Highest number of years of experience the posting asks for, or null when it names none.
+export function yearsRequired(raw) {
+  const text = String(raw || '');
+  let need = null;
+  for (const m of text.matchAll(/\b(\d{1,2})\s*\+?\s*(?:(?:-|–|to)\s*\d{1,2}\s*\+?\s*)?(?:years?|yrs?)\b/gi)) {
+    const n = Number(m[1]);
+    if (!n || n > 25) continue;
+    // "5 years" only counts next to experience wording, so "18 years of age" or "a 2 year contract" do not.
+    const around = text.slice(Math.max(0, m.index - 50), m.index + m[0].length + 70).toLowerCase();
+    if (!/experience|\bexp\b|pqe|post[- ]qualif|similar (role|position)|track record|background|working (in|as|with|on)|hands[- ]on/.test(around)) continue;
+    need = Math.max(need ?? 0, n);
+  }
+  return need;
 }
 
 // "3 hours ago", "Reposted 2 days ago", "Just posted", "2026-11-26" -> age in hours (null if unknown)
@@ -146,12 +178,9 @@ export function prescreen(job, profile) {
   const raw = job.description || '';
   const flag = profile.red_flag_phrases.find((p) => has(desc, norm(p)));
   if (flag) add(-35, `Red-flag phrase in JD: "${flag}"`);
-  if (profile.needs_sponsorship && /(unable|not able|cannot|can't|will not|won't|does not|do not)\s+(to\s+)?(provide\s+|offer\s+)?sponsor|no (visa )?sponsorship|without (the need for )?(visa )?sponsorship/i.test(raw)) {
-    add(-40, 'JD says no visa sponsorship');
-  }
+  if (profile.needs_sponsorship && SPONSOR_NO.test(raw)) add(-40, 'JD says no visa sponsorship');
   if (profile.years_experience) {
-    const mins = [...raw.matchAll(/(\d{1,2})\s*\+?\s*(?:(?:-|–|to)\s*\d{1,2}\s*\+?\s*)?(?:years|yrs)/gi)].map((m) => Number(m[1])).filter((n) => n <= 25);
-    const need = mins.length ? Math.max(...mins) : 0;
+    const need = yearsRequired(raw) || 0;
     if (need > profile.years_experience + 2) add(-15, `Asks for ${need}+ years (client has ${profile.years_experience})`);
   }
 

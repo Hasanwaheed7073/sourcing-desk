@@ -3,6 +3,7 @@
 // changes the brain queued. The extension stays the only writer of client data.
 import { buildPlaybook, searchStats, GROUPS } from './playbook.js';
 import { sweepSummary } from './sweep.js';
+import { exportModel } from './gptmodel.js';
 
 const dayOf = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
@@ -23,6 +24,9 @@ export function snapshot(S) {
     const label = Object.fromEntries(pb.map((s) => [s.id, s.label]));
     return {
       id: c.id, name: c.name, dailyTarget: c.dailyTarget, profile: c.profile, directive: c.directive || null, sweep: sweepSummary(c),
+      // How the client's own GPT scores roles, and how well the extension predicts it so far.
+      scoring_model: c.model ? exportModel(c.model).scoring_model : null,
+      scoring_accuracy: c.model && c.calib?.n ? { real_gpt_scores_checked: c.calib.n, average_error_points: c.calib.mae, same_apply_call_percent: c.calib.agree } : null,
       today: {
         date: day,
         approved: todays.filter((j) => j.status === 'approved' || j.status === 'applied').length,
@@ -39,7 +43,8 @@ export function snapshot(S) {
       jobs: c.jobs.filter((j) => j.capturedAt >= since).slice(-150).map((j) => ({
         jid: j.jid, title: j.title, company: j.company, location: j.location, postedText: j.postedText, postedHours: j.postedHours,
         url: j.url, status: j.status, capturedAt: j.capturedAt, source: j.source || 'user', found_by_search: label[j.searchId] || null,
-        prescreen: j.screen ? { score: j.screen.score, verdict: j.screen.verdict, reasons: j.screen.reasons.map((r) => r.sign + ' ' + r.text) } : null,
+        prescreen: j.screen ? { score: j.screen.score, verdict: j.screen.verdict, reasons: j.screen.reasons.map((r) => r.sign + ' ' + r.text),
+          ...(j.screen.gpt ? { predicted_gpt_verdict: j.screen.gpt.verdict } : {}) } : null,
         vet: j.vet || null, description: String(j.description || '').slice(0, 1800),
       })),
     };

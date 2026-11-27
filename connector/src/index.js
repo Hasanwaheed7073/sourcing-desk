@@ -11,7 +11,7 @@ import { VETTING_METHOD } from '../../extension/lib/vetting.js';
 import { DurableObject } from 'cloudflare:workers';
 
 const PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05'];
-const SERVER_INFO = { name: 'sourcing-desk', title: 'Sourcing Desk', version: '0.1.0' };
+const SERVER_INFO = { name: 'sourcing-desk', title: 'Sourcing Desk', version: '0.2.0' };
 const CORS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, OPTIONS',
@@ -21,6 +21,7 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), { status
 
 const INSTRUCTIONS = `You are the brain of a reverse-recruiting operation. The user sources jobs for several clients; the goal per client is their daily target of roles posted in the last 24 hours that the client can apply to now and realistically interview for.
 Start with list_clients, then get_client for the one being worked on. Use the numbers (which searches were run, what they yielded, what vetting approved or rejected) to decide where to look next.
+Each client also has their own GPT that vets roles against their résumé. When get_client returns a gpt_scoring_model, that is how that GPT scores: weighted factors, hard blockers, caps and the scores from which it says apply or maybe. Score jobs with it so your verdicts agree with the GPT's. In job lists, prescreen.score is then the extension's prediction of that GPT's score.
 Write tools do not change data instantly: they queue a change that the user's browser extension applies within about a minute while its panel is open. Tell the user that when you use one.
 update_profile needs the FULL profile object in the same shape get_client returns, not a partial patch.`;
 
@@ -204,6 +205,7 @@ export class Desk extends DurableObject {
         const recent = (statuses) => c.jobs.filter((j) => statuses.includes(j.status)).slice(0, 25)
           .map((j) => ({ id: j.jid, title: j.title, company: j.company, location: j.location, reason: j.vet?.reason || '' }));
         return { id: c.id, name: c.name, daily_target: c.dailyTarget, today: c.today, directive: c.directive || null, sweep: c.sweep || null, profile: c.profile,
+          gpt_scoring_model: c.scoring_model || null, gpt_scoring_accuracy: c.scoring_accuracy || null,
           searches: c.searches, recent: { approved: recent(['approved', 'applied']), maybe: recent(['maybe']), rejected: recent(['rejected']) } };
       }
       case 'list_jobs': {
@@ -216,8 +218,9 @@ export class Desk extends DurableObject {
         const ids = (a.job_ids || []).map((x) => String(x).toLowerCase());
         const jobs = c.jobs.filter((j) => ids.includes(j.jid.toLowerCase()));
         if (!jobs.length) throw new Error('No jobs with those ids. Use list_jobs to see valid ids.');
-        return { client: c.name, how_to_vet: VETTING_METHOD, client_rules: { deal_breakers: c.profile?.deal_breakers || [], vetting_rubric: c.profile?.vetting_rubric || [] },
-          note: 'Vet every job with how_to_vet first, then the client rules. A job whose description is empty cannot be approved.', jobs };
+        return { client: c.name, how_to_vet: VETTING_METHOD,
+          client_rules: { deal_breakers: c.profile?.deal_breakers || [], vetting_rubric: c.profile?.vetting_rubric || [], gpt_scoring_model: c.scoring_model || null },
+          note: 'Vet every job with how_to_vet first, then the client rules. If gpt_scoring_model is set, it is how this client\'s own GPT scores: use its factors for fit_score and its thresholds for the verdict. A job whose description is empty cannot be approved.', jobs };
       }
       case 'update_profile':
         if (!a.profile || typeof a.profile !== 'object' || !(a.profile.titles || a.profile.locations)) throw new Error('profile must be the full profile object including titles and locations');

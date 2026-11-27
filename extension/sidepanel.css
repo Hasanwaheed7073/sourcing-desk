@@ -103,6 +103,13 @@ details summary { cursor: pointer; }
 .reasons .pos::before { content: "+"; color: var(--pos); }
 .reasons .neg::before { content: "−"; color: var(--neg); }
 .reasons .unk::before { content: "?"; color: var(--amber); }
+.reasons .mid::before { content: "~"; color: var(--muted); }
+.factor { padding: 5px 0 0; }
+.factor .bar.thin { height: 4px; margin: 3px 0 2px; }
+.rules { padding: 8px 0 0; }
+.rules ul { margin-top: 2px; }
+details.warn { margin: 8px 0; }
+.empty p { margin: 0 0 10px; }
 .screen { margin-top: 4px; }
 .warn { background: var(--warn-bg); color: var(--warn-ink); border-radius: 7px; padding: 6px 8px; margin-bottom: 8px; font-size: 12px; }
 

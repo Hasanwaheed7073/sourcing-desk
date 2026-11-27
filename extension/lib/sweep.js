@@ -2,12 +2,14 @@
 // Chrome (where they are signed in to LinkedIn), reads every result, opens the ones
 // that survive the title screen to fetch the description, and queues them for vetting.
 // It works in small steps so the background worker can do it on its one-minute timer.
-import { prescreen, parsePosted, canonicalUrl, findDuplicate } from './score.js';
+import { parsePosted, canonicalUrl, findDuplicate } from './score.js';
 import { extractJob } from './extract.js';
+import { screenJob } from './gptmodel.js';
 
 const MAX_SEARCHES = 6;      // result pages read per sweep
 const MAX_OPENED = 40;       // job pages opened per sweep
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const pace = { scale: 1 }; // tests set this to 0 so the human-speed pauses take no time
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms * pace.scale));
 const chunk = (a, n) => { const out = []; for (let i = 0; i < a.length; i += n) out.push(a.slice(i, i + n)); return out; };
 
 // Country-wide title searches. Title groups are small so LinkedIn's OR matching stays sharp.
@@ -119,11 +121,23 @@ async function publicDescription(id) {
 
 const linkedInId = (url) => (String(url || '').match(/linkedin\.com\/jobs\/view\/(?:[^/]*-)?(\d+)/) || [])[1] || '';
 
+// Reading descriptions is where a sweep spends most of its time, so the public copies of the
+// next three roles are fetched together, a little apart. Returns how many came back empty.
+const ahead = new Map();
+async function fetchAhead(cards) {
+  const todo = cards.filter((c) => !ahead.has(c.id));
+  if (!todo.length) return 0;
+  await sleep(600 + Math.random() * 400);
+  await Promise.all(todo.map(async (c, i) => { await sleep(i * 400); ahead.set(c.id, await publicDescription(c.id)); }));
+  return todo.filter((c) => badDescription(ahead.get(c.id))).length;
+}
+
 // Returns a real description for one LinkedIn job, or none. The public copy is tried first:
 // it is one quick request and needs no tab. Only if that fails is the job page opened.
 async function readJob(tabId, id) {
-  await sleep(500 + Math.random() * 700);
-  let description = await publicDescription(id);
+  let description;
+  if (ahead.has(id)) { description = ahead.get(id); ahead.delete(id); }
+  else { await sleep(500 + Math.random() * 700); description = await publicDescription(id); }
   let page = null;
   if (badDescription(description)) {
     await go(tabId, `https://www.linkedin.com/jobs/view/${id}/`);
@@ -161,6 +175,7 @@ function finish(sw, note) {
   sw.note = note || '';
   sw.finishedAt = Date.now();
   sw.queue = []; sw.pending = []; sw.repair = [];
+  ahead.clear();
   if (sw.tabId != null) { chrome.tabs.remove(sw.tabId).catch(() => {}); sw.tabId = null; }
 }
 
@@ -179,26 +194,12 @@ export async function sweepStep(c, budgetMs = 40000) {
         if (description) {
           job.description = description;
           if (!job.postedText && page?.postedText) { job.postedText = page.postedText; job.postedHours = parsePosted(page.postedText); }
-          job.screen = prescreen(job, c.profile);
+          job.screen = screenJob(job, c);
           sw.repaired++;
         }
-      } else if (sw.pending.length) {
-        const card = sw.pending.shift();
-        const { page, description: desc } = await readJob(tabId, card.id);
-        sw.opened++;
-        const j = {
-          url: canonicalUrl(`https://www.linkedin.com/jobs/view/${card.id}/`),
-          title: card.title, company: card.company || page?.company || '', location: card.location || page?.location || '',
-          postedText: card.postedText || page?.postedText || '', applicants: page?.applicants || '', description: desc,
-        };
-        j.postedHours = parsePosted(j.postedText);
-        j.remote = /\bremote\b/i.test(j.location);
-        const screen = prescreen(j, c.profile);
-        if (screen.verdict === 'skip' || findDuplicate(j, c.jobs)) { sw.skipped++; continue; }
-        c.jobs.push({ ...j, id: 'j' + Date.now().toString(36) + sw.opened, jid: 'J' + c.seq++, searchId: null, source: 'sweep',
-          capturedAt: Date.now(), screen, status: 'captured' });
-        sw.added++;
-      } else if (sw.queue.length && sw.opened + sw.pending.length < MAX_OPENED) {
+      } else if (sw.queue.length) {
+        // Every result page is read before any job is opened, so the pages that do get
+        // opened are the most promising of the whole sweep, not just of the first search.
         const search = sw.queue.shift();
         await go(tabId, search.url);
         const res = await run(tabId, extractCards);
@@ -215,9 +216,35 @@ export async function sweepStep(c, budgetMs = 40000) {
             postedText: card.postedText, postedHours: parsePosted(card.postedText), description: '' };
           const old = j.postedHours != null && j.postedHours > 30;
           const dup = findDuplicate(j, c.jobs) || sw.pending.some((p) => p.id === card.id);
-          if (old || dup || prescreen(j, c.profile).verdict === 'skip' || sw.opened + sw.pending.length >= MAX_OPENED) { sw.skipped++; continue; }
-          sw.pending.push(card);
+          // With no description yet, a card is only dropped when even its best case cannot reach "maybe".
+          const screen = old || dup ? null : screenJob(j, c);
+          if (!screen || screen.verdict === 'skip') { sw.skipped++; continue; }
+          sw.pending.push({ ...card, rank: screen.score + (screen.gpt ? screen.gpt.upper / 1000 : 0) });
         }
+      } else if (sw.pending.length) {
+        if (!sw.ranked) {
+          sw.ranked = true;
+          sw.pending.sort((a, b) => (b.rank || 0) - (a.rank || 0));
+          sw.skipped += sw.pending.splice(MAX_OPENED).length; // one sweep opens the best 40 and no more
+          continue;
+        }
+        // If LinkedIn starts refusing the public copies, go back to one role at a time.
+        if (!sw.oneByOne && (await fetchAhead(sw.pending.slice(0, 3))) >= 2) sw.oneByOne = true;
+        const card = sw.pending.shift();
+        const { page, description: desc } = await readJob(tabId, card.id);
+        sw.opened++;
+        const j = {
+          url: canonicalUrl(`https://www.linkedin.com/jobs/view/${card.id}/`),
+          title: card.title, company: card.company || page?.company || '', location: card.location || page?.location || '',
+          postedText: card.postedText || page?.postedText || '', applicants: page?.applicants || '', description: desc,
+        };
+        j.postedHours = parsePosted(j.postedText);
+        j.remote = /\bremote\b/i.test(j.location);
+        const screen = screenJob(j, c);
+        if (screen.verdict === 'skip' || findDuplicate(j, c.jobs)) { sw.skipped++; continue; }
+        c.jobs.push({ ...j, id: 'j' + Date.now().toString(36) + sw.opened, jid: 'J' + c.seq++, searchId: null, source: 'sweep',
+          capturedAt: Date.now(), screen, status: 'captured' });
+        sw.added++;
       } else {
         finish(sw, sw.seen ? '' : 'LinkedIn showed no results for these searches.');
       }

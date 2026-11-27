@@ -3,8 +3,139 @@ import { VETTING_METHOD } from './vetting.js';
 // Replies come back as JSON so the extension can import them without retyping.
 import { PROFILE_SHAPE } from './profile.js';
 import { GROUPS } from './playbook.js';
+import { exportModel, mismatches } from './gptmodel.js';
 
 const clip = (s, n) => (String(s || '').length > n ? String(s).slice(0, n) + ' […]' : String(s || ''));
+
+// ---------- teaching the extension how this client's GPT scores ----------
+const MODEL_SHAPE = `{
+  "scoring_model": {
+    "thresholds": { "apply": 75, "maybe": 60 },
+    "factors": [
+      { "name": "Role and title fit", "weight": 25, "looks_at": "title", "default_percent": 20,
+        "levels": [
+          { "label": "exact target role", "percent": 100, "when": "core_title" },
+          { "label": "same work under another name", "percent": 75, "match": ["phrase", "another spelling"] },
+          { "label": "wrong function", "percent": 0, "match": ["sales", "recruiter"] }
+        ] },
+      { "name": "Industry and employer type", "weight": 20, "looks_at": "any", "default_percent": 40,
+        "levels": [
+          { "label": "best sector for this client", "percent": 100, "match": ["words that name it"] },
+          { "label": "acceptable sector", "percent": 60, "match": ["..."] },
+          { "label": "sector to stay out of", "percent": 0, "match": ["..."] }
+        ] },
+      { "name": "Must-have requirements", "weight": 20, "type": "count", "looks_at": "description", "full_marks_at": 60, "default_percent": 50,
+        "match": ["8 to 15 phrases a job description that fits this client would contain"] },
+      { "name": "Freshness", "weight": 10, "default_percent": 50,
+        "levels": [
+          { "label": "last 24 hours", "percent": 100, "when": "posted_within_hours:24" },
+          { "label": "older than 3 days", "percent": 20, "when": "posted_over_hours:72" }
+        ] }
+    ],
+    "hard_blockers": [
+      { "label": "employer will not sponsor", "when": "sponsorship_refused" },
+      { "label": "needs a licence the client does not hold", "match": ["exact phrases"], "looks_at": "description" }
+    ],
+    "caps": [ { "label": "what limits the score", "max_score": 45, "match": ["exact phrases"] } ],
+    "adjustments": [ { "label": "small bonus or penalty", "points": 5, "match": ["exact phrases"] } ],
+    "notes": "anything about your scoring that these rules cannot express"
+  }
+}`;
+
+const TESTS_HELP = `posted_within_hours:N, posted_over_hours:N, reposted, applicants_over:N,
+  years_required_over:N, years_required_at_most:N, years_not_stated,
+  salary_below:N, salary_at_least:N, salary_not_stated   (N is the yearly amount, digits only)
+  sponsorship_refused, sponsorship_offered, sponsorship_not_mentioned,
+  remote, hybrid, onsite, no_description,
+  core_title, adjacent_title, stretch_title, title_not_listed   (the title lists in the search profile below)
+  in_target_location, outside_target_locations, target_company, avoid_company   (also from the search profile)`;
+
+const DETECTION = `HOW THE TOOL DETECTS THINGS
+The tool cannot read like you do. It only does plain text matching and a few built-in tests. So every level, blocker, cap and adjustment needs ONE of these:
+- "match": lower-case words or short phrases that would literally appear in the job's title, company name, location or description. Give several spellings and synonyms. "sales" works; "roles that feel too commercial" does not.
+- "when": one of these built-in tests (you choose the number N):
+  ${TESTS_HELP}
+"looks_at" says where the "match" phrases are searched: title, company, location, description, or any.
+Levels are checked top to bottom and the first one that fits wins, so put the most specific first.
+"default_percent" is what the factor earns when no level fits or the posting does not say.
+A factor with "type": "count" earns its points by how many of its "match" phrases the description contains; "full_marks_at" is the percent of them that earns full points. Use it for must-have requirements and skills.`;
+
+function profileDigest(p) {
+  if (!p) return '(no search profile yet)';
+  const row = (label, items) => `- ${label}: ${items?.length ? items.join('; ') : 'none'}`;
+  return [row('core titles', p.titles.core), row('adjacent titles', p.titles.adjacent), row('stretch titles', p.titles.stretch),
+    row('target locations', [...p.locations.map((l) => l.name), p.remote_ok ? 'remote accepted' : ''].filter(Boolean)),
+    row('target companies', p.companies.target), row('companies to avoid', p.companies.avoid)].join('\n');
+}
+
+// Roles this GPT has already scored for the client: its rules have to explain them.
+function scoredHistory(client, limit = 12) {
+  const rows = client.jobs.filter((j) => j.vet?.by === 'gpt' && Number.isFinite(j.vet.score))
+    .sort((a, b) => (b.vettedAt || 0) - (a.vettedAt || 0)).slice(0, limit);
+  if (!rows.length) return '';
+  return `\n\nROLES YOU HAVE ALREADY SCORED FOR THIS CLIENT\nYour rules must reproduce these scores to within about 10 points. Use them to check your weights before you answer.\n`
+    + rows.map((j) => `- ${j.vet.score} (${j.vet.verdict || j.status}) | ${j.title} @ ${j.company || '?'} | ${j.location || '?'}${j.vet.reason ? ' | ' + clip(j.vet.reason, 160) : ''}`).join('\n');
+}
+
+export function scoringPrompt(client) {
+  return `I want my sourcing tool to predict the fit score YOU would give a job for my client${client.name ? ' ' + client.name : ''}, before I send that job to you. Then it only sends you roles you are likely to approve, and I stop wasting your time and mine on the rest. For that it needs your scoring written down as rules it can run by itself.
+
+Describe how you actually score roles for this client in this project: your instructions, the résumé and preferences you hold, and the verdicts you have already given here. Do not describe how roles ought to be scored in general.
+
+Work through these questions, then put the answers into the JSON at the end.
+
+1. FACTORS. What are the 5 to 9 things that move your 0-100 fit score for this client, and how many points is each one worth? (Usual ones: role and title fit, industry or sector, employer type, seniority, must-have requirements, years of experience, location and work mode, visa sponsorship or work authorisation, salary, how fresh the posting is.) The weights must add up to 100.
+2. LEVELS. Inside each factor, which situations do you tell apart, from best to worst, and what percent of that factor's points does each earn? Be concrete and complete: name the industries, the titles, the cities, the employer types, the tools. For example, for an industry factor: which sectors get 100 percent, which get 60, which get 0.
+3. DEFAULT. For each factor, what percent do you give when the posting does not say, or nothing on your list applies?
+4. HARD BLOCKERS. What makes you say skip whatever the rest looks like?
+5. CAPS. What keeps the score low even when the rest is strong? (For example: "asks for a qualification the client does not have: never above 45".)
+6. ADJUSTMENTS. Which small bonuses or penalties do you apply on top, and how many points?
+7. THRESHOLDS. From what score do you say apply, and from what score maybe?
+
+${DETECTION}
+
+THE CLIENT'S SEARCH PROFILE IN THE TOOL
+${profileDigest(client.profile)}${scoredHistory(client)}
+
+Reply with ONE JSON code block and nothing else, in this shape (the content below is only an illustration of the format; replace all of it with your real rules for this client):
+
+\`\`\`json
+${MODEL_SHAPE}
+\`\`\``;
+}
+
+// Sent when the rules have drifted from the scores the GPT really gives.
+export function correctionPrompt(client) {
+  const cal = client.calib || {};
+  const rows = mismatches(client, 8);
+  const blocks = rows.map((m) => `### ${m.jid}: ${m.title} @ ${m.company || '?'} (${m.location || '?'})
+You scored it ${m.actual} (${m.verdict}). Your written rules give ${m.rules}.${m.reason ? '\nYour reason: ' + clip(m.reason, 220) : ''}
+What the rules counted:
+${m.blocked.length ? m.blocked.map((b) => `- BLOCKER hit: ${b}`).join('\n') + '\n' : ''}${m.parts.map((p) => `- ${p.name}: ${Math.round(p.points)} of ${Math.round(p.weight)}${p.label ? ` (${p.label}${p.evidence ? ': "' + p.evidence + '"' : ''})` : ' (no level matched, default used)'}`).join('\n')}`).join('\n\n');
+  const drift = (cal.drift || []).map((d) => `- ${d.name}: across ${d.n} roles you gave ${Math.abs(d.bias)} points ${d.bias > 0 ? 'more' : 'less'} than the rules do (the factor is worth ${Math.round(d.weight)})`).join('\n');
+
+  return `Earlier in this project you wrote down how you score roles for my client${client.name ? ' ' + client.name : ''}, as rules my sourcing tool runs to predict your fit score. The predictions are now off by ${cal.maeRaw ?? '?'} points on average across ${cal.n || 0} roles you really scored. I need the rules corrected so they explain your real scores.
+
+Below are your current rules, then the roles where they were furthest from the score you actually gave, with what the rules counted for each one.
+
+For every role, work out which rule is wrong or missing: a weight that is too high or too low, a level that should have matched but its phrases do not appear in real postings, a blocker or cap you apply but never wrote down. Then reply with the FULL corrected scoring model, not a list of changes.
+${drift ? `\nFACTORS THAT ARE CONSISTENTLY OFF\n${drift}\n` : ''}
+${DETECTION}
+
+YOUR CURRENT RULES
+\`\`\`json
+${JSON.stringify(exportModel(client.model), null, 1)}
+\`\`\`
+
+WHERE THE RULES AND YOUR REAL SCORES DISAGREE MOST
+
+${blocks || '(no scored roles with a description yet)'}
+
+THE CLIENT'S SEARCH PROFILE IN THE TOOL
+${profileDigest(client.profile)}
+
+Reply with ONE JSON code block and nothing else: the full corrected {"scoring_model": {...}} in the same shape as your current rules.`;
+}
 
 export function intakePrompt(client) {
   return `You are the job-search strategist for my client${client.name ? ' ' + client.name : ''}. I am their reverse recruiter. Every day I source roles posted in the last 24 hours that they can apply to immediately and realistically get interviews for. My target is ${client.dailyTarget}+ such roles per day.
@@ -39,10 +170,16 @@ URL: ${j.url}
 Description:
 ${clip(j.description, 3500) || '(not captured, judge from the title and company)'}`).join('\n\n');
 
+  // With a scoring model, the GPT also reports its points per factor, which is what lets
+  // the extension see exactly where its prediction and the real score part ways.
+  const factors = client.model?.factors || [];
+  const factorLine = factors.length ? `\n    "factor_scores": { ${factors.map((f) => `${JSON.stringify(f.name)}: 0`).join(', ')} },` : '';
+  const factorNote = factors.length ? `\n"fit_score" is your usual 0-100 score. Under "factor_scores" give the points you awarded for each factor of your scoring model (maximums: ${factors.map((f) => `${f.name} ${Math.round(f.weight)}`).join(', ')}). My tool compares them with its own prediction and learns from the difference.\n` : '\n"fit_score" is a 0-100 score.\n';
+
   return `Vet these ${jobs.length} job${jobs.length === 1 ? '' : 's'} for my client${client.name ? ' ' + client.name : ''}, using their résumé and everything you know about them in this project.
 
 I only want roles that are apply-ready today and likely to lead to an interview. Follow the method below exactly.
-${rubric}
+${rubric}${factorNote}
 Reply with ONE JSON code block and nothing else:
 
 \`\`\`json
@@ -50,7 +187,7 @@ Reply with ONE JSON code block and nothing else:
   {
     "id": "the job id exactly as given, e.g. ${jobs[0]?.jid || 'J1'}",
     "verdict": "apply | maybe | skip",
-    "fit_score": 0,
+    "fit_score": 0,${factorLine}
     "interview_odds": "high | medium | low",
     "reason": "one or two sentences: the deciding factor",
     "resume_angle": "what to lead with when tailoring the résumé for this role",

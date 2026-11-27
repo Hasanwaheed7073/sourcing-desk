@@ -1,29 +1,71 @@
 # Sourcing Desk
 
-A Chrome side-panel extension for reverse recruiters. It holds a search profile per client, turns it into a daily list of searches, captures and pre-screens jobs, and runs the vetting loop with each client's GPT.
+A Chrome side-panel extension for reverse recruiters. For each client it finds roles posted in the last 24 hours, predicts the score the client's own GPT would give each one, and sends only the strongest for a verdict. The goal is the daily target of approved, apply-ready roles per client with as little manual work as possible.
 
-## Install
+## Quick start for the team
 
-1. Open `chrome://extensions` and switch on **Developer mode**.
-2. Click **Load unpacked** and pick the `extension` folder.
-3. Pin the icon. Clicking it opens the panel beside whatever page you are on.
+### Install (once, about 2 minutes)
 
-## Daily loop
+1. On this repository's page press **Code → Download ZIP** and unzip it somewhere you will keep it.
+2. Open `chrome://extensions` in Chrome and switch on **Developer mode** (top right).
+3. Press **Load unpacked** and pick the `extension` folder from the unzipped files.
+4. Pin the Sourcing Desk icon. Clicking it opens the panel beside whatever page you are on.
 
-1. **Client tab → Copy intake prompt.** Send it in the client's GPT project, then paste the reply back. That creates the search profile (titles, locations, exclusions, where the roles concentrate, vetting rubric).
-2. **Today tab** always shows the single next move. **Searches tab** lists every search: LinkedIn last-24h links, LinkedIn AI prompts, Google X-ray of company ATS pages, other boards, target companies.
-3. On a job page press **Alt+Shift+C** (or *Capture this tab*). The job is read off the page and scored against the profile, with reasons.
-4. **Jobs tab → Copy vetting prompt.** Paste into the client's GPT, paste its reply back. Verdicts attach to each job by id.
-5. **Copy approved as table** pastes straight into a spreadsheet tracker.
-6. **Copy debrief prompt / brain brief** hands results and per-search yield to the GPT or brain model. Its JSON reply can rewrite the profile and add searches.
+To update later: download the ZIP again, replace the folder, and press the reload arrow on the Sourcing Desk card in `chrome://extensions`.
 
-All data stays in the browser (`chrome.storage.local`). Use **All clients → Export backup** to keep a copy.
+### Set up a client (once per client, about 5 minutes)
 
-## Brain connector (Meta Muse)
+Each client needs a GPT project that already holds their résumé and preferences.
 
-The `connector` folder is a small server that lets Muse read every client's search and direct it. The extension pushes a snapshot of each client to it; Muse reads that through tools and queues changes (profile updates, new searches, jobs it found, verdicts, a directive), which the extension applies within about a minute while its panel is open.
+1. **All clients → Add client.** On the **Client** tab paste the link to their GPT project.
+2. **Build the search.** Client tab → **Copy intake prompt** → send it in the GPT project → copy the GPT's whole reply → **Paste GPT reply**. This creates the search profile: titles, locations, exclusions, target employers.
+3. **Teach it the GPT's scoring.** Client tab → **Copy scoring questions** → send in the same GPT project → paste the reply back. From now on every job shows *"GPT would give ~82"*, the score that GPT would most likely give, with the breakdown.
 
-Muse runs in Meta's cloud, so the server has to be on the public internet. It is built for Cloudflare Workers (free plan is enough).
+If a teammate already set the client up, skip steps 2 and 3: they press **Share setup with a teammate** on the Client tab and send you the file, and you add it with **All clients → Import client**.
+
+### Every day, per client
+
+1. **Sweep.** Today tab → **Sweep now**. You must be signed in to LinkedIn in the same Chrome. It reads the last-24-hours searches, ranks every result, opens the 40 strongest and queues them with their full descriptions. It takes a few minutes and runs in a background tab.
+2. **Vet.** Jobs tab → **Copy vetting prompt** → send in the client's GPT project → **Paste verdicts**. Each prompt carries the 6 strongest waiting jobs. Repeat until the daily target is reached.
+3. **Hand over.** Jobs tab → **Copy approved as table** and paste into your tracker.
+4. **End of day (optional).** Client tab → **Copy debrief prompt**. The GPT's reply tightens tomorrow's search.
+
+The **Today** tab always shows the single next move, so you can also just follow it.
+
+All data stays in your own browser (`chrome.storage.local`). Nothing is shared between teammates unless you send a setup file. Use **All clients → Export backup** to keep a copy.
+
+## How the score works
+
+Without a scoring model, jobs are ranked by a general checklist (title, location, freshness, skills). That number is only a rough filter and will not match the GPT.
+
+With a scoring model, the number is a prediction of that client's GPT:
+
+- **The GPT writes its own rules.** The scoring questions ask it for the factors behind its 0-100 fit score, the weight of each, the situations it tells apart inside each factor (which industries get full points, which get none), its hard blockers, its caps, and the scores from which it says apply or maybe.
+- **The extension runs those rules on every job** using plain text matching and built-in tests: posting age, years of experience asked for, salary, visa sponsorship offered or refused, remote or on site, and the title and location lists in the search profile.
+- **It knows what it does not know.** A job seen only as a search result has no description yet, so the factors that need one are counted at their default and the job keeps its best possible score. It is only dropped when even that best case cannot reach "maybe".
+- **It checks itself against the real GPT.** Every time you paste verdicts, the real fit scores are compared with the predictions. From 3 real scores on, a correction is fitted and all waiting jobs are re-scored. The Client tab shows how far off the predictions are on average and how often the apply-or-not call matches.
+- **It tells you when the rules have drifted.** The vetting prompt asks the GPT for its points per factor, so the extension can see which factor it gets wrong. **Copy correction prompt** sends the GPT its own rules with the worst mismatches, and its reply replaces the rules.
+
+Only verdicts pasted from the client's GPT are used for this. Verdicts recorded by the brain connector are kept apart.
+
+## How roles are vetted
+
+One method is used everywhere (`extension/lib/vetting.js`): it is in the prompt pasted into a client's GPT and the brain receives it with every `get_jobs` call. It runs six checks in order: hard blockers, whether the opening is real and fresh, requirement match, level fit, whether the résumé can tell the story, and whether it is worth the effort. Client-specific rules from the profile are applied on top.
+
+What it is based on:
+
+- Requirement match of about 50% gives interview odds close to a 90% match (TalentWorks analysis of 6,000+ applications, reported by CNBC and The Ladders).
+- Early applicants get several times more interviews (TalentWorks, as reported by secondary sources; the exact window and multiplier vary between write-ups).
+- About one in five listings is not meant to be filled; listing age and repeated reposting are the main warning signs (Greenhouse estimate, Remote Rocketship and Kickresume analyses).
+- A gap in a legally required credential is real, a gap in experience is usually negotiable (career coaches Amy Everhart and Austin Belcak).
+
+## Optional: brain connector (Meta Muse)
+
+Not needed for the loop above. The `connector` folder is a small server that lets a brain model such as Muse read every client's search and direct it: start a sweep, read the queue, record verdicts, change the profile. With it you can say "run <client>" to Muse and come back to vetted roles.
+
+One connector serves one person's browser. A teammate who wants the brain needs their own copy; the steps are the same.
+
+Muse runs in Meta's cloud, so the server has to be on the public internet. It is built for Cloudflare Workers (the free plan is enough).
 
 1. Create a free Cloudflare account, then in the `connector` folder run:
    ```
@@ -37,9 +79,15 @@ Muse runs in Meta's cloud, so the server has to be on the public internet. It is
 4. Press **Sync now**. The status should say Connected.
 5. Press **Copy setup message for Muse** and send it to Muse. When Muse asks for the token, paste it into its secure credential prompt, and let it save the connector as a skill.
 
-Tools Muse gets: `list_clients`, `get_client`, `list_jobs`, `get_jobs`, `update_profile`, `add_searches`, `add_jobs`, `set_job_verdicts`, `set_directive`.
+Tools the brain gets: `list_clients`, `get_client`, `list_jobs`, `get_jobs`, `run_sweep`, `update_profile`, `add_searches`, `add_jobs`, `set_job_verdicts`, `set_directive`, `reload_extension`. When a client has a scoring model, the brain receives it too, so its verdicts follow the client's GPT.
 
-Anyone holding the token can read and change client search data, so treat it like a password. Client profiles and captured job details are stored on your Cloudflare account and are readable by Muse.
+Anyone holding the token can read and change client search data, so treat it like a password and never commit it. Client profiles and captured job details are stored on your Cloudflare account and are readable by the brain model you connect.
+
+## Things to know
+
+- The sweep browses LinkedIn with your own signed-in account, at a human pace and capped at 40 job pages per sweep. Automated browsing is against LinkedIn's terms, so use it with that in mind.
+- Capturing by hand always works: on any job page press **Alt+Shift+C** (or **Capture this tab**).
+- The extension never sends anything to the GPT by itself. You copy the prompt and paste the reply.
 
 ## Development
 
@@ -53,13 +101,10 @@ npm run dev                # connector at http://127.0.0.1:8787 (token: local-de
 npm test                   # end-to-end test against the running dev connector
 ```
 
-## How roles are vetted
+Where things live:
 
-One method is used everywhere (`extension/lib/vetting.js`): the brain receives it with every `get_jobs` call, and it is included in the prompt pasted into a client's GPT. It runs six checks in order: hard blockers, whether the opening is real and fresh, requirement match, level fit, whether the résumé can tell the story, and whether it is worth the effort. Client-specific rules from the profile are applied on top.
-
-What it is based on:
-
-- Requirement match of about 50% gives interview odds close to a 90% match (TalentWorks analysis of 6,000+ applications, reported by CNBC and The Ladders).
-- Early applicants get several times more interviews (TalentWorks, as reported by secondary sources; the exact window and multiplier vary between write-ups).
-- About one in five listings is not meant to be filled; listing age and repeated reposting are the main warning signs (Greenhouse estimate, Remote Rocketship and Kickresume analyses).
-- A gap in a legally required credential is real, a gap in experience is usually negotiable (career coaches Amy Everhart and Austin Belcak).
+- `extension/lib/gptmodel.js` reads the GPT's scoring model, runs it, and learns from real verdicts.
+- `extension/lib/prompts.js` holds every prompt that is copied into a GPT.
+- `extension/lib/sweep.js` is the automatic LinkedIn sweep.
+- `extension/lib/score.js` is the general checklist used until a client has a scoring model.
+- `connector/src/index.js` is the brain connector (a stateless MCP server on a Cloudflare Durable Object).

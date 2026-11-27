@@ -7,6 +7,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { snapshot } from '../extension/lib/sync.js';
 import { normalizeProfile } from '../extension/lib/profile.js';
 import { newClient } from '../extension/lib/store.js';
+import { normalizeModel } from '../extension/lib/gptmodel.js';
 
 const base = process.argv[2] || 'http://127.0.0.1:8787';
 const token = process.argv[3] || 'local-dev-token';
@@ -19,6 +20,10 @@ c.profile = normalizeProfile({ headline: 'B2B SaaS PM', seniority: 'Senior', yea
   titles: { core: ['Senior Product Manager'], adjacent: ['Product Owner'] }, locations: [{ name: 'Austin, TX', mode: 'hybrid' }], skills: { must: ['SQL'] } });
 c.jobs.push({ id: 'j1', jid: 'J1', title: 'Senior Product Manager', company: 'Acme', location: 'Austin, TX', url: 'https://example.com/1', postedText: '2 hours ago', postedHours: 2,
   description: 'Own the roadmap. SQL required.', capturedAt: Date.now(), status: 'captured', screen: { score: 85, verdict: 'vet', reasons: [{ sign: '+', text: 'Core title match' }] } });
+// How this client's own GPT scores, as the extension stores it after the scoring questions.
+c.model = normalizeModel({ thresholds: { apply: 75, maybe: 60 }, factors: [
+  { name: 'Role fit', weight: 60, looks_at: 'title', default_percent: 10, levels: [{ label: 'target role', percent: 100, when: 'core_title' }] },
+  { name: 'Skills', weight: 40, type: 'count', match: ['sql', 'roadmap'] }], hard_blockers: [{ label: 'no sponsorship', when: 'sponsorship_refused' }] });
 const S = { clients: [c] };
 
 // --- auth ---
@@ -55,11 +60,16 @@ assert.equal(list.clients[0].today.waiting_for_vetting, 1);
 const full = await call('get_client', { client: 'dana' });
 assert.equal(full.profile.titles.core[0], 'Senior Product Manager');
 assert.ok(full.searches.length > 5 && 'run_today' in full.searches[0]);
+assert.deepEqual(full.gpt_scoring_model.thresholds, { apply: 75, maybe: 60 }, 'the brain sees how the client\'s GPT scores');
+assert.deepEqual(full.gpt_scoring_model.factors.map((f) => [f.name, f.weight]), [['Role fit', 60], ['Skills', 40]]);
+assert.equal(full.gpt_scoring_model.hard_blockers[0].when, 'sponsorship_refused');
 
 const jobs = await call('list_jobs', { client: c.id, status: 'to_vet' });
 assert.equal(jobs.count, 1);
 assert.ok(!('description' in jobs.jobs[0]), 'list_jobs omits descriptions');
-assert.match((await call('get_jobs', { client: c.id, job_ids: ['j1'] })).jobs[0].description, /roadmap/);
+const detail = await call('get_jobs', { client: c.id, job_ids: ['j1'] });
+assert.match(detail.jobs[0].description, /roadmap/);
+assert.equal(detail.client_rules.gpt_scoring_model.factors.length, 2, 'the scoring model travels with the jobs to vet');
 assert.match((await call('get_client', { client: 'nobody' })).error, /No single client matches/);
 assert.match((await call('update_profile', { client: c.id, profile: { headline: 'x' } })).error, /full profile/);
 console.log('ok  read tools and input checks');

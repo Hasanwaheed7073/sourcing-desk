@@ -23,31 +23,44 @@ const ensureAlarm = () => chrome.alarms.create('brain-sync', { periodInMinutes: 
 chrome.runtime.onInstalled.addListener(ensureAlarm);
 chrome.runtime.onStartup.addListener(ensureAlarm);
 
+let busy = false; // true while an earlier timer tick is still working through a sweep
+
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== 'brain-sync') return;
   // An open panel owns the data. Its own timer can be slowed by Chrome, so nudge it every minute.
   if (await panelOpen()) { chrome.runtime.sendMessage({ type: 'sync-now' }).catch(() => {}); return; }
-  const S = await load();
-  S.sync = { ...emptySync(), ...(S.sync || {}) };
-  const synced = async () => {
-    if (!S.sync.url || !S.sync.token) return;
-    try {
-      const first = await runSync(S, false);
-      // A second pass sends the acknowledgements and the updated snapshot straight away.
-      if (first.count) await runSync(S, false);
-    } catch (e) {
-      S.sync.lastError = e.message;
+  if (busy) return;
+  busy = true;
+  try {
+    const S = await load();
+    S.sync = { ...emptySync(), ...(S.sync || {}) };
+    const synced = async () => {
+      if (!S.sync.url || !S.sync.token) return;
+      try {
+        const first = await runSync(S, false);
+        // A second pass sends the acknowledgements and the updated snapshot straight away.
+        if (first.count) await runSync(S, false);
+      } catch (e) {
+        S.sync.lastError = e.message;
+      }
+    };
+    await synced();
+    // A sweep the brain asked for runs through in this one wake-up instead of one slice a
+    // minute (Chrome gives a worker about five minutes per event). Progress is saved and
+    // reported after every slice, so nothing is lost if the worker is stopped part-way.
+    const started = Date.now();
+    while (S.clients.some(sweepRunning) && Date.now() - started < 240000) {
+      await sweepStep(S.clients.find(sweepRunning), 30000);
+      // A panel that opened meanwhile owns the data now and carries the sweep on by itself.
+      if (await panelOpen()) return;
+      await save(S);
+      await synced();
     }
-  };
-  await synced();
-  // A sweep the brain asked for: do one slice of it per timer tick, then report progress.
-  const sweeping = S.clients.find(sweepRunning);
-  if (sweeping) { await sweepStep(sweeping, 40000); await synced(); }
-  // A panel may have opened while this ran; it now owns the data, so do not overwrite it.
-  const reload = S.sync.reloadWanted;
-  S.sync.reloadWanted = false;
-  if (!(await panelOpen())) await save(S);
-  if (reload && !S.clients.some(sweepRunning)) chrome.runtime.reload();
+    const reload = S.sync.reloadWanted;
+    S.sync.reloadWanted = false;
+    if (!(await panelOpen())) await save(S);
+    if (reload && !S.clients.some(sweepRunning)) chrome.runtime.reload();
+  } finally { busy = false; }
 });
 // Also make sure the timer exists whenever the worker wakes for any reason.
 chrome.alarms.get('brain-sync').then((a) => { if (!a) ensureAlarm(); });

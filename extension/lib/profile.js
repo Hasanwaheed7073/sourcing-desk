@@ -138,9 +138,9 @@ function scan(s) {
   return undefined;
 }
 
-// A pasted reply can carry a profile, vetting verdicts, extra searches, or a mix.
+// A pasted reply can carry a profile, a scoring model, vetting verdicts, extra searches, or a mix.
 export function classify(data) {
-  const out = { profile: null, vet: null, searches: null };
+  const out = { profile: null, vet: null, searches: null, model: null };
   const isVetRow = (r) => r && typeof r === 'object' && r.id != null && r.verdict != null;
   if (Array.isArray(data)) {
     if (data.some(isVetRow)) out.vet = data.filter(isVetRow);
@@ -150,6 +150,9 @@ export function classify(data) {
     if (Array.isArray(data[k]) && data[k].some(isVetRow)) out.vet = data[k].filter(isVetRow);
   }
   if (Array.isArray(data.add_searches)) out.searches = data.add_searches;
+  // The scoring model: wrapped as the prompt asks, or sent bare with its factors at the top level.
+  const model = data.scoring_model || data.scoringModel || (data.factors && typeof data.factors === 'object' ? data : null);
+  if (model && typeof model === 'object' && model.factors) out.model = model;
   const prof = data.profile && typeof data.profile === 'object' ? data.profile : data;
   if (prof.titles || prof.locations || prof.skills) out.profile = prof;
   return out;
