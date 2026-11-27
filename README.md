@@ -25,7 +25,7 @@ If a teammate already set the client up, skip steps 2 and 3: they press **Share 
 
 ### Every day, per client
 
-1. **Sweep.** Today tab → **Sweep now**. You must be signed in to LinkedIn in the same Chrome. It reads the last-24-hours searches, ranks every result, opens the 40 strongest and queues them with their full descriptions. It takes a few minutes and runs in a background tab.
+1. **Sweep.** Today tab → **Sweep now**. You must be signed in to LinkedIn in the same Chrome. It reads the last-24-hours searches in a background tab, ranks every result, and queues the 40 strongest with their full descriptions. It takes a few minutes. A role whose description could not be fetched is queued without one and tried again by the next sweep.
 2. **Vet.** Jobs tab → **Copy vetting prompt** → send in the client's GPT project → **Paste verdicts**. Each prompt carries the 6 strongest waiting jobs. Repeat until the daily target is reached.
 3. **Hand over.** Jobs tab → **Copy approved as table** and paste into your tracker.
 4. **End of day (optional).** Client tab → **Copy debrief prompt**. The GPT's reply tightens tomorrow's search.
@@ -85,14 +85,15 @@ Anyone holding the token can read and change client search data, so treat it lik
 
 ## Things to know
 
-- The sweep browses LinkedIn with your own signed-in account, at a human pace and capped at 40 job pages per sweep. Automated browsing is against LinkedIn's terms, so use it with that in mind.
+- The sweep opens up to 6 LinkedIn search pages with your own signed-in account, at a human pace. Job descriptions are then read from LinkedIn's public copy of each posting, without your account, one at a time (LinkedIn refuses them when they come faster) and capped at 40 per sweep. Automated browsing is against LinkedIn's terms, so use it with that in mind.
 - Capturing by hand always works: on any job page press **Alt+Shift+C** (or **Capture this tab**).
 - The extension never sends anything to the GPT by itself. You copy the prompt and paste the reply.
 
 ## Development
 
 ```
-node tools/test.mjs        # logic tests
+node tools/test.mjs             # logic tests, including a full sweep with Chrome and LinkedIn faked
+node tools/test-background.mjs  # the background worker's timer tick, with a panel opening mid-sweep
 node tools/serve.mjs       # preview the panel at http://localhost:5178/sidepanel.html
 node tools/make-icons.mjs  # regenerate icons
 

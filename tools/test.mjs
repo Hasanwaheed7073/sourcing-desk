@@ -311,16 +311,20 @@ await test('sweep reads every search first, then opens the strongest roles', asy
     [...Array.from({ length: 30 }, (_, i) => card(200 + i, 'Senior Product Manager', 'Core' + i)), card(100, 'Product Owner', 'Own0', 'Dallas, TX')],
     [card(300, 'Group Product Manager', 'Stretch')],
   ];
-  let page = -1, url = '';
+  let page = -1, tabsClosed = 0;
+  const visited = [];
   const listeners = new Set();
   globalThis.chrome = {
     tabs: {
-      create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => {},
-      update: async (id, info) => { url = info.url; if (/jobs\/search/.test(url)) page++; queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' }))); },
+      create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => { tabsClosed++; },
+      update: async (id, info) => { visited.push(info.url); if (/jobs\/search/.test(info.url)) page++; queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' }))); },
       onUpdated: { addListener: (l) => listeners.add(l), removeListener: (l) => listeners.delete(l) },
     },
-    scripting: { executeScript: async ({ func }) => [{ result: func.name === 'extractCards' ? { cards: pages[page], signedOut: false, place: 'United States' } : null }] },
+    // The third result page never settles, as a frozen background tab would: the script injected into it never returns.
+    scripting: { executeScript: ({ func }) => (page === 2 ? new Promise(() => {})
+      : Promise.resolve([{ result: func.name === 'extractCards' ? { cards: pages[page], signedOut: false, place: 'United States' } : null }])) },
   };
+  pace.tabMs = 40;
   // Jobs already in the list, as on a real day: one vetted earlier, then two that were queued
   // without a description. One posting has since been taken down, the other can still be read.
   // (The repair pass once silently did nothing unless the job to repair happened to be first.)
@@ -346,21 +350,36 @@ await test('sweep reads every search first, then opens the strongest roles', asy
     if (id.endsWith('5') && asked[id] === 1) return { ok: false, status: 429, text: async () => '' };
     return { ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${longJd} ${longJd}</div>` };
   };
+  // What the caller is told to write to storage, and when.
+  const saves = [];
+  const hooks = { save: async () => { saves.push({ searchesLeft: sweeper.sweep.queue.length, tab: sweeper.sweep.tabId, repairsLeft: sweeper.sweep.repair.length }); } };
   try {
     assert.equal(startSweep(sweeper).searchesTotal, 3);
     assert.deepEqual(sweeper.sweep.repair, ['old1', 'old2']);
-    for (let i = 0; i < 20 && sweeper.sweep.status === 'running'; i++) await sweepStep(sweeper, 5000);
-  } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
+    // Someone else has taken over (a side panel opened): the step does nothing at all.
+    await sweepStep(sweeper, 5000, { stop: async () => true });
+    assert.deepEqual([sweeper.sweep.repair.length, sweeper.sweep.queue.length, saves.length, visited.length], [2, 3, 0, 0]);
+    for (let i = 0; i < 20 && sweeper.sweep.status === 'running'; i++) await sweepStep(sweeper, 5000, hooks);
+  } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; pace.tabMs = 25000; }
   const sw = sweeper.sweep;
   const found = sweeper.jobs.filter((j) => j.source === 'sweep');
   assert.equal(sw.status, 'done', sw.note);
-  assert.equal(sw.seen, 63);
-  assert.equal(sw.opened, 40, 'one sweep opens 40 job pages at most');
+  assert.equal(sw.seen, 62, 'the two result pages that loaded are read in full');
+  assert.equal(sw.opened, 40, 'one sweep reads 40 job descriptions at most');
   assert.equal(found.length, 40);
   const titles = found.map((j) => j.title);
   assert.ok(titles.slice(0, 30).every((t) => t === 'Senior Product Manager'), 'core titles from the second search are opened before weaker ones from the first');
   assert.ok(!titles.includes('Product Marketing Intern'));
-  assert.equal(sw.skipped, 63 - 40);
+  assert.equal(sw.skipped, 62 - 40);
+  // A result page that never settles is given up on after a time limit instead of hanging the sweep.
+  assert.equal(sw.unread, 1);
+  assert.match(sw.note, /1 of 3 LinkedIn search pages could not be read/);
+  // Progress is written down before each slow page read: the search is already off the list and the tab is on record.
+  assert.deepEqual(saves.slice(0, 3), [{ searchesLeft: 2, tab: 7, repairsLeft: 0 }, { searchesLeft: 1, tab: 7, repairsLeft: 0 }, { searchesLeft: 0, tab: 7, repairsLeft: 0 }]);
+  // The tab is used for the three result pages only, never for a job page, and is closed once.
+  assert.equal(visited.length, 3);
+  assert.ok(visited.every((u) => /linkedin\.com\/jobs\/search/.test(u)));
+  assert.deepEqual([tabsClosed, sw.tabId], [1, null]);
   // Descriptions: one request at a time, and a refused request is retried instead of lost.
   assert.equal(overlapped, false, 'public copies must never be requested at the same time');
   assert.equal(sw.refused, 4);
@@ -373,9 +392,15 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   assert.equal(vetted.description.length, 400);
   const summary = sweepSummary(sweeper);
   assert.deepEqual([summary.requests_linkedin_refused, summary.descriptions_repair_attempted, summary.descriptions_repaired, summary.job_pages_read], [4, 2, 1, 40]);
+  assert.equal(summary.search_pages_unread, 1);
   assert.deepEqual(startSweep(sweeper).repair, ['old1'], 'a second sweep tries the missing posting once more');
   gone.repairTries = 2;
   assert.deepEqual(startSweep(sweeper).repair, []);
+  // Nothing can stay "running" for ever: a sweep left unfinished for 20 minutes is closed.
+  sweeper.sweep.startedAt = Date.now() - 21 * 60000;
+  await sweepStep(sweeper, 1000);
+  assert.equal(sweeper.sweep.status, 'done');
+  assert.match(sweeper.sweep.note, /20 minutes/);
 });
 
 console.log(`\n${n} test groups passed`);

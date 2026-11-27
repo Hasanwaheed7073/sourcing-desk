@@ -79,7 +79,7 @@ async function pumpSweep() {
     for (;;) {
       const c = S.clients.find(sweepRunning);
       if (!c) break;
-      await sweepStep(c, 15000);
+      await sweepStep(c, 15000, { save: () => save(S) });
       await save(S);
       if (!document.getElementById('modal').className && V.tab !== 'client') render();
       scheduleSync(1000);

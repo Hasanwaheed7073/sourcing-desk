@@ -1,14 +1,16 @@
 // Automatic LinkedIn sweep. Runs the client's last-24-hours searches in the user's own
-// Chrome (where they are signed in to LinkedIn), reads every result, opens the ones
-// that survive the title screen to fetch the description, and queues them for vetting.
-// It works in small steps so the background worker can do it on its one-minute timer.
+// Chrome (where they are signed in to LinkedIn), reads every result, ranks them, and
+// fetches the description of the strongest from LinkedIn's public copy of each posting.
+// It works in small steps so the background worker can do it on its one-minute timer,
+// and writes its progress down as it goes so a stopped worker loses seconds, not the sweep.
 import { parsePosted, canonicalUrl, findDuplicate } from './score.js';
-import { extractJob } from './extract.js';
 import { screenJob } from './gptmodel.js';
 
 const MAX_SEARCHES = 6;      // result pages read per sweep
-const MAX_OPENED = 40;       // job pages opened per sweep
-export const pace = { scale: 1 }; // tests set this to 0 so the human-speed pauses take no time
+const MAX_OPENED = 40;       // job descriptions read per sweep
+const MAX_AGE = 20 * 60000;  // a sweep still unfinished after this long is closed, so nothing stays "running" for ever
+// Tests set scale to 0 so the human-speed pauses take no time, and shorten tabMs.
+export const pace = { scale: 1, tabMs: 25000 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms * pace.scale));
 const chunk = (a, n) => { const out = []; for (let i = 0; i < a.length; i += n) out.push(a.slice(i, i + n)); return out; };
 
@@ -92,19 +94,6 @@ export async function extractCards() {
   return { cards: out, signedOut, place };
 }
 
-// Runs inside a LinkedIn job page: waits until the "About the job" block has rendered.
-export async function waitForJobPage() {
-  const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-  const sel = '[componentkey^="JobDetails_AboutTheJob"], #job-details, .jobs-description__content, .show-more-less-html__markup';
-  for (let i = 0; i < 16; i++) {
-    const el = document.querySelector(sel);
-    if (el && (el.innerText || el.textContent || '').trim().length > 200) return true;
-    window.scrollBy(0, 500);
-    await wait(500);
-  }
-  return false;
-}
-
 const JUNK = /show match details|use ai to assess how you fit|people clicked apply|tailor my resume/i;
 export const badDescription = (d) => !d || d.length < 300 || JUNK.test(d);
 
@@ -125,29 +114,25 @@ async function publicDescription(id) {
 
 const linkedInId = (url) => (String(url || '').match(/linkedin\.com\/jobs\/view\/(?:[^/]*-)?(\d+)/) || [])[1] || '';
 
-// Returns a real description for one LinkedIn job, or none. The public copy is tried first:
-// it is one quick request and needs no tab. Only if that fails is the job page opened.
-// These requests go strictly one at a time. Measured on 2026-11-28: three within a second
-// had about half refused, while one roughly every 1.6 seconds had none refused. A refused
-// request is retried after a pause, and the rest of the sweep leaves a longer gap.
-async function readJob(tabId, id, sw) {
+// The description of one LinkedIn job from its public copy, or '' when there is none.
+// - One request at a time. Measured on 2026-11-28: three within a second had about half
+//   refused, one roughly every 1.6 seconds had none refused. A refused request is retried
+//   after a pause, and the rest of the sweep leaves a longer gap.
+// - The job page itself is no longer opened in the background tab as a second attempt. On
+//   2026-11-28 that took about 20 seconds per job and returned nothing in all 11 cases,
+//   because LinkedIn does not render the description in a tab that is not on screen. A job
+//   that gets no description here is queued without one and tried again by the next sweep.
+async function readJob(id, sw, hooks) {
   await sleep((sw.gap || 900) + Math.random() * 700);
   let got = await publicDescription(id);
   for (let i = 0; got.refused && i < 2; i++) {
     sw.refused = (sw.refused || 0) + 1;
     sw.gap = Math.min(3000, (sw.gap || 900) + 700);
     await sleep(4000 + i * 4000 + Math.random() * 1000);
+    await hooks.stop?.(); // an extension call during the long pause, which also keeps the background worker awake
     got = await publicDescription(id);
   }
-  let description = got.text;
-  let page = null;
-  if (badDescription(description)) {
-    await go(tabId, `https://www.linkedin.com/jobs/view/${id}/`);
-    try { await run(tabId, waitForJobPage); page = await run(tabId, extractJob); } catch { /* no description for this one */ }
-    description = page?.description || '';
-  }
-  if (badDescription(description)) description = '';
-  return { page, description };
+  return badDescription(got.text) ? '' : got.text;
 }
 
 async function go(tabId, url) {
@@ -170,43 +155,65 @@ async function sweepTab(sw) {
   return tab.id;
 }
 
-const run = async (tabId, func) => (await chrome.scripting.executeScript({ target: { tabId }, func }))[0]?.result;
+// Runs a function inside the sweep tab, with a hard stop. A page that never settles, or a tab
+// Chrome has frozen, must not be able to hang the sweep (and with it the background worker).
+const run = (tabId, func) => new Promise((resolve) => {
+  const timer = setTimeout(() => resolve(null), pace.tabMs);
+  chrome.scripting.executeScript({ target: { tabId }, func })
+    .then((r) => resolve(r?.[0]?.result ?? null), () => resolve(null))
+    .finally(() => clearTimeout(timer));
+});
 
-function finish(sw, note) {
-  sw.status = note && !sw.added && /sign|no search/i.test(note) ? 'error' : 'done';
-  sw.note = note || '';
-  sw.finishedAt = Date.now();
-  sw.queue = []; sw.pending = []; sw.repair = [];
+function closeTab(sw) {
   if (sw.tabId != null) { chrome.tabs.remove(sw.tabId).catch(() => {}); sw.tabId = null; }
 }
 
+function finish(sw, note) {
+  sw.status = note && !sw.added && /sign|no search|could not be read/i.test(note) ? 'error' : 'done';
+  sw.note = note || '';
+  sw.finishedAt = Date.now();
+  sw.queue = []; sw.pending = []; sw.repair = [];
+  closeTab(sw);
+}
+
 // Does as much of the sweep as fits in `budgetMs`, then returns. Call again until it reports done.
-export async function sweepStep(c, budgetMs = 40000) {
+//   hooks.save()  writes the client data to storage. It is called before anything slow and
+//                 every few seconds in between, so stopping part-way costs seconds of work.
+//   hooks.stop()  returns true when someone else has taken over (a side panel that opened
+//                 while the background worker was sweeping); the step then ends at once.
+export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
   const sw = c.sweep;
   if (!sweepRunning(c)) return false;
+  if (Date.now() - sw.startedAt > MAX_AGE) { finish(sw, 'Stopped: the sweep was still unfinished after 20 minutes.'); return true; }
   const until = Date.now() + budgetMs;
+  let saved = Date.now();
+  const save = async (now) => { if (hooks.save && (now || Date.now() - saved > 8000)) { saved = Date.now(); await hooks.save(); } };
   try {
-    const tabId = await sweepTab(sw);
     while (Date.now() < until && sw.status === 'running') {
+      if (await hooks.stop?.()) break;
       if (sw.repair?.length) {
         // Take the id first: shifting inside find() would use up the whole list on the first lookup.
         const repairId = sw.repair.shift();
         const job = c.jobs.find((x) => x.id === repairId);
         if (!job) continue;
-        const { page, description } = await readJob(tabId, linkedInId(job.url), sw);
+        const description = await readJob(linkedInId(job.url), sw, hooks);
         sw.repairTried = (sw.repairTried || 0) + 1;
         if (description) {
           job.description = description;
-          if (!job.postedText && page?.postedText) { job.postedText = page.postedText; job.postedHours = parsePosted(page.postedText); }
           job.screen = screenJob(job, c);
           sw.repaired++;
         } else job.repairTries = (job.repairTries || 0) + 1; // after two misses a later sweep stops trying
+        await save();
       } else if (sw.queue.length) {
-        // Every result page is read before any job is opened, so the pages that do get
-        // opened are the most promising of the whole sweep, not just of the first search.
+        // Every result page is read before any description is fetched, so the roles that get
+        // one are the most promising of the whole sweep, not just of the first search.
         const search = sw.queue.shift();
+        const tabId = await sweepTab(sw);
+        await save(true); // the search is off the list and the tab is on record before the slow part
         await go(tabId, search.url);
         const res = await run(tabId, extractCards);
+        if (!sw.queue.length) closeTab(sw); // the tab is only needed for result pages
+        if (!res) { sw.unread = (sw.unread || 0) + 1; continue; }
         if (res?.signedOut) { finish(sw, 'LinkedIn is not signed in in this Chrome. Sign in to LinkedIn and run the sweep again.'); break; }
         if (wrongPlace(search.where, res?.place)) {
           sw.skipped += (res?.cards || []).length;
@@ -233,12 +240,12 @@ export async function sweepStep(c, budgetMs = 40000) {
           continue;
         }
         const card = sw.pending.shift();
-        const { page, description: desc } = await readJob(tabId, card.id, sw);
+        const desc = await readJob(card.id, sw, hooks);
         sw.opened++;
         const j = {
           url: canonicalUrl(`https://www.linkedin.com/jobs/view/${card.id}/`),
-          title: card.title, company: card.company || page?.company || '', location: card.location || page?.location || '',
-          postedText: card.postedText || page?.postedText || '', applicants: page?.applicants || '', description: desc,
+          title: card.title, company: card.company || '', location: card.location || '',
+          postedText: card.postedText || '', applicants: '', description: desc,
         };
         j.postedHours = parsePosted(j.postedText);
         j.remote = /\bremote\b/i.test(j.location);
@@ -247,8 +254,12 @@ export async function sweepStep(c, budgetMs = 40000) {
         c.jobs.push({ ...j, id: 'j' + Date.now().toString(36) + sw.opened, jid: 'J' + c.seq++, searchId: null, source: 'sweep',
           capturedAt: Date.now(), screen, status: 'captured' });
         sw.added++;
+        await save();
       } else {
-        finish(sw, sw.seen ? '' : 'LinkedIn showed no results for these searches.');
+        const unread = sw.unread ? `${sw.unread} of ${sw.searchesTotal} LinkedIn search pages could not be read.` : '';
+        finish(sw, sw.seen ? [sw.note, unread].filter(Boolean).join(' ')
+          : unread ? 'The LinkedIn search pages could not be read. Check that LinkedIn opens in this Chrome, then run the sweep again.'
+          : 'LinkedIn showed no results for these searches.');
       }
     }
   } catch (e) {
@@ -268,6 +279,7 @@ export function sweepSummary(c) {
     searches_left: sw.queue.length, job_pages_left_to_open: sw.pending.length,
     results_seen: sw.seen, added_to_queue: sw.added, skipped: sw.skipped, job_pages_read: sw.opened || 0,
     descriptions_repaired: sw.repaired || 0, descriptions_repair_attempted: sw.repairTried || 0,
-    descriptions_left_to_repair: sw.repair?.length || 0, requests_linkedin_refused: sw.refused || 0, note: sw.note || '',
+    descriptions_left_to_repair: sw.repair?.length || 0, requests_linkedin_refused: sw.refused || 0,
+    search_pages_unread: sw.unread || 0, note: sw.note || '',
   };
 }

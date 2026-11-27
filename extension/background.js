@@ -34,32 +34,43 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   try {
     const S = await load();
     S.sync = { ...emptySync(), ...(S.sync || {}) };
+    // Saves, unless a side panel has opened since this tick began: from then on the panel
+    // owns the data, and writing over it could undo something the user just did there.
+    const keep = async () => { if (!(await panelOpen())) await save(S); };
     const synced = async () => {
-      if (!S.sync.url || !S.sync.token) return;
-      try {
-        const first = await runSync(S, false);
-        // A second pass sends the acknowledgements and the updated snapshot straight away.
-        if (first.count) await runSync(S, false);
-      } catch (e) {
-        S.sync.lastError = e.message;
+      if (S.sync.url && S.sync.token) {
+        try {
+          const first = await runSync(S, false);
+          // What the brain asked for is written down before it is acknowledged or acted on.
+          // (Up to 0.4.2 it was first saved after a slice of work, so a sweep that had just
+          // been started was lost if the worker stopped or a panel opened in between, while
+          // the server went on showing it as running.)
+          if (first.count) { await keep(); await runSync(S, false); }
+        } catch (e) {
+          S.sync.lastError = e.message;
+        }
       }
+      await keep();
     };
     await synced();
     // A sweep the brain asked for runs through in this one wake-up instead of one slice a
-    // minute (Chrome gives a worker about five minutes per event). Progress is saved and
-    // reported after every slice, so nothing is lost if the worker is stopped part-way.
+    // minute (Chrome gives a worker about five minutes per event). The sweep saves its own
+    // progress as it goes and stops at once if a panel opens.
     const started = Date.now();
+    const hooks = { save: keep, stop: panelOpen };
     while (S.clients.some(sweepRunning) && Date.now() - started < 240000) {
-      await sweepStep(S.clients.find(sweepRunning), 30000);
-      // A panel that opened meanwhile owns the data now and carries the sweep on by itself.
+      await sweepStep(S.clients.find(sweepRunning), 25000, hooks);
+      // A panel that opened meanwhile carries the sweep on from what was last saved.
       if (await panelOpen()) return;
-      await save(S);
       await synced();
     }
+    if (await panelOpen()) return;
     const reload = S.sync.reloadWanted;
     S.sync.reloadWanted = false;
-    if (!(await panelOpen())) await save(S);
+    await save(S);
     if (reload && !S.clients.some(sweepRunning)) chrome.runtime.reload();
+  } catch (e) {
+    console.error('Sourcing Desk: background tick failed', e);
   } finally { busy = false; }
 });
 // Also make sure the timer exists whenever the worker wakes for any reason.
