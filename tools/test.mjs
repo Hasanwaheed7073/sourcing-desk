@@ -580,7 +580,13 @@ await test('the label follows the scores from which the GPT really says maybe an
   assert.deepEqual([screenJob(job, c).score, screenJob(job, c).gpt.verdict], [96, 'apply']);
   c.calib = { ...cal, a: 1, b: -26, mae: 6 };
   const seen = screenJob(job, c);
-  assert.deepEqual([seen.score, seen.gpt.verdict, seen.verdict], [70, 'skip', 'borderline'], 'labelled as this GPT would call it, but still worth a slot by its stated thresholds');
+  assert.deepEqual([seen.score, seen.gpt.verdict, seen.verdict], [70, 'skip', 'borderline'], 'labelled as this GPT would call it; within reach of its real maybe line, so still worth a slot');
+  // Not within reach: the stated "maybe from 60" would have kept this one, the real line of 77 does not.
+  c.calib = { ...cal, a: 1, b: -30, mae: 6 };
+  assert.deepEqual([screenJob(job, c).score, screenJob(job, c).verdict], [66, 'skip']);
+  // Predictions that have been running 14 points off widen what counts as within reach.
+  c.calib.forecast = { n: 0, mae: null, bias: null, recent: { n: 6, mae: 14, bias: 14 } };
+  assert.equal(screenJob(job, c).verdict, 'borderline');
 });
 
 await test('a verdict given without the description is not used to measure the rules', () => {

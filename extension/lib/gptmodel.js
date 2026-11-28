@@ -560,7 +560,7 @@ export function forecast(c) {
 
 // Bumped whenever the way rules are run or measured changes, so stored predictions and
 // accuracy figures made by an older version are worked out again after an update.
-export const ENGINE_REV = 4;
+export const ENGINE_REV = 5;
 export function refresh(c) {
   if (!c?.model || c.engineRev === ENGINE_REV) return false;
   learn(c);
@@ -655,15 +655,17 @@ export function screenJob(job, client) {
   const score = blocked && cal.blockCap != null ? Math.min(fix(r.raw), cal.blockCap) : fix(r.raw);
   const upper = blocked ? score : Math.max(score, fix(r.best));
   const th = model.thresholds;
-  // The label follows the scores from which this GPT has really said maybe and apply, once
-  // there are enough verdicts to tell. Whether a job is worth a vetting slot follows the
-  // thresholds the GPT stated, which are the more generous of the two.
+  // Both the label and the decision whether a job is worth a vetting slot follow the scores
+  // from which this GPT has really said maybe and apply, once there are enough verdicts to
+  // tell. (They followed the stated thresholds for the slot at first. One GPT states "maybe
+  // from 60", gives about 54 to any job at all through its defaults, and has never said maybe
+  // below 78: every result of a sweep, a Sales Manager included, counted as worth sending.)
   const cut = cal.cut || th;
   // How far off a prediction can reasonably be: jobs within this margin still go to the GPT. The fit on
   // the roles the rules were written from flatters them, so it never counts for less than 8 points.
   const margin = clamp(Math.max(cal.mae ?? 8, cal.forecast?.recent?.n >= 3 ? cal.forecast.recent.mae : 8), 5, 15);
   const gptVerdict = blocked ? 'skip' : score >= cut.apply ? 'apply' : score >= cut.maybe ? 'maybe' : 'skip';
-  const verdict = blocked || upper + margin < th.maybe ? 'skip' : score + margin >= th.apply ? 'vet' : 'borderline';
+  const verdict = blocked || upper + margin < cut.maybe ? 'skip' : score + margin >= cut.apply ? 'vet' : 'borderline';
   // What the GPT would give the job if it were sent now, without its description.
   const asIs = r.asIs < r.raw ? Math.min(score, fix(r.asIs)) : null;
 

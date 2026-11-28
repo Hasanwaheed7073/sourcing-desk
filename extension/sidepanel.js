@@ -386,7 +386,7 @@ function accuracy(c) {
   const before = cal.maeRaw > cal.mae + 1 ? ` (${cal.maeRaw} before it corrected itself)` : '';
   // The harder test: the score shown before a job was sent, against what the GPT then gave.
   const rec = cal.forecast?.recent;
-  const lean = rec?.n && Math.abs(rec.bias) >= 5 ? ` (${rec.bias > 0 ? 'too high' : 'too low'} by ${Math.abs(rec.bias)} on average)` : '';
+  const lean = rec?.n && Math.abs(rec.bias) >= 5 ? `, ${rec.bias > 0 ? 'too high' : 'too low'} by ${Math.abs(rec.bias)} overall` : '';
   const shown = rec?.n ? ` The harder test: for the last ${rec.n} role${rec.n === 1 ? '' : 's'} sent, the score shown beforehand was off by ${rec.mae} points on average${lean}.`
       + (cal.forecast.n < rec.n ? ` The GPT has rewritten its rules since ${cal.forecast.n ? 'some' : 'all'} of them, so the next verdicts show how the new rules do.` : '')
     : ' These are the roles the rules were written from; the next verdicts show how well they predict new roles.';
