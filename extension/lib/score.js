@@ -8,13 +8,97 @@ export const norm = (s) => String(s || '').toLowerCase().replace(/&/g, ' and ')
 
 export const has = (hay, needle) => needle && (' ' + hay + ' ').includes(' ' + needle + ' ');
 
-export function titleHit(jobTitle, list) {
+// How a job title relates to a list of target titles:
+//   exact: true   the target title is in it as written ("Graduate Site Engineer" has "Site Engineer")
+//   exact: false  its words are all there but not together ("Site Services Engineer"), which is
+//                 usually a different job
+export function titleMatch(jobTitle, list) {
   const jt = norm(jobTitle);
   const set = new Set(jt.split(' '));
-  return (list || []).find((t) => {
+  let loose = null;
+  for (const t of list || []) {
     const n = norm(t);
-    return n && (has(jt, n) || n.split(' ').every((w) => set.has(w)));
+    if (!n) continue;
+    if (has(jt, n)) return { title: t, exact: true };
+    if (!loose && n.split(' ').every((w) => set.has(w))) loose = { title: t, exact: false };
+  }
+  return loose;
+}
+export const titleHit = (jobTitle, list) => titleMatch(jobTitle, list)?.title;
+
+// Which of the client's title lists a job title belongs to: core, adjacent, stretch or none.
+// A title that only has the words of a target title scattered through it counts one list lower.
+// (Measured on one client's 91 vetted roles, 2026-11-28: listed titles were approved 10 times
+// in 56, unlisted titles 0 times in 35, and the one scattered match scored 19.)
+const TIERS = ['core', 'adjacent', 'stretch'];
+export function titleTier(jobTitle, titles) {
+  let best = null;
+  TIERS.forEach((list, i) => {
+    const m = titleMatch(jobTitle, (titles || {})[list]);
+    const rank = m ? i + (m.exact ? 0 : 1) : 9;
+    if (m && (!best || rank < best.rank || (rank === best.rank && m.exact && !best.exact))) best = { rank, title: m.title, exact: m.exact };
   });
+  if (!best) return { tier: 'none', title: '', exact: false };
+  return { tier: TIERS[best.rank] || 'none', title: best.title, exact: best.exact };
+}
+
+// Which target location a job is in. `exact` is the town itself; otherwise it is the county or
+// region written after the town ("Woking, Surrey" also covers a job listed only as "Surrey").
+const COUNTRY = /^(united kingdom|uk|great britain|england|scotland|wales|northern ireland|united states|usa|us|canada|australia|ireland|india|germany|france|netherlands|united arab emirates|uae|remote|anywhere)$/;
+export function placeHit(location, locations, country) {
+  const loc = norm(location);
+  if (!loc) return null;
+  let area = null;
+  for (const l of locations || []) {
+    const parts = String(l?.name || '').split(',').map(norm).filter(Boolean);
+    if (parts[0] && parts[0] !== 'remote' && has(loc, parts[0])) return { name: l.name, exact: true };
+    if (!area && parts.slice(1).some((p) => p.length > 3 && !COUNTRY.test(p) && p !== norm(country) && has(loc, p))) area = { name: l.name, exact: false };
+  }
+  return area;
+}
+
+// Two words that differ only in their ending: survey / surveying, estimate / estimation.
+function sameWord(a, b) {
+  if (a === b) return true;
+  const short = Math.min(a.length, b.length);
+  if (short < 4) return false;
+  let i = 0;
+  while (i < short && a[i] === b[i]) i++;
+  return i >= Math.max(4, short - 3) && i >= Math.max(a.length, b.length) * 0.6;
+}
+// The words of `phrase` appear in `words` next to each other and in order, whatever their endings.
+export function phraseIn(words, phrase) {
+  outer: for (let i = 0; i + phrase.length <= words.length; i++) {
+    for (let k = 0; k < phrase.length; k++) if (!sameWord(words[i + k], phrase[k])) continue outer;
+    return true;
+  }
+  return false;
+}
+const FILL = new Set(['and', 'or', 'of', 'the', 'a', 'an', 'in', 'on', 'to', 'for', 'with', 'at', 'by', 'as']);
+
+// Does a job description (as a list of normalised words) name this skill? Skills written the
+// way a résumé puts them, such as "Setting Out and Site Surveys", never appear word for word
+// in a posting. So it also counts when
+//   - two or more of the skill's words stand together ("setting out"),
+//   - most of its words are there in any order ("surveying and setting out techniques"),
+//   - or an abbreviation in it is there ("CDM", "RAMS").
+// Checked on a real site-engineer posting (2026-11-28): word-for-word found 0 of the client's
+// 9 skills, this finds 5, and 1 of 9 in a factory maintenance posting.
+export function namesSkill(words, skill) {
+  const toks = norm(skill).split(' ').filter(Boolean);
+  if (!toks.length || !words.length) return false;
+  if (toks.length === 1) return words.some((w) => sameWord(w, toks[0]));
+  if (phraseIn(words, toks)) return true;
+  for (let n = toks.length - 1; n >= 2; n--) {
+    for (let i = 0; i + n <= toks.length; i++) {
+      const run = toks.slice(i, i + n);
+      if (!FILL.has(run[0]) && !FILL.has(run[n - 1]) && phraseIn(words, run)) return true;
+    }
+  }
+  const content = toks.filter((w) => !FILL.has(w) && w.length > 1);
+  const there = content.filter((w) => words.some((x) => sameWord(x, w))).length;
+  if (there >= 2 && there >= content.length * 0.6) return true;
+  return (String(skill).match(/\b[A-Z][A-Z0-9]{1,5}\b/g) || []).some((a) => words.includes(a.toLowerCase()));
 }
 
 function level(text) {
@@ -125,14 +209,15 @@ export function prescreen(job, profile) {
   }
   if (company && profile.companies.target.some((c) => has(company, norm(c)))) add(10, 'Target company');
 
-  // Title
-  const core = titleHit(title, profile.titles.core);
-  const adj = !core && titleHit(title, profile.titles.adjacent);
-  const stretch = !core && !adj && titleHit(title, profile.titles.stretch);
-  if (core) add(35, `Core title match (${core})`);
-  else if (adj) add(25, `Adjacent title (${adj})`);
-  else if (stretch) add(15, `Stretch title (${stretch})`);
-  else add(-10, 'Title is not on the target list');
+  // Title. An unlisted title costs more than a place outside the target areas: in the vetted
+  // history this was measured on, the title decided far more approvals than the place did.
+  const tt = titleTier(title, profile.titles);
+  const core = tt.tier === 'core';
+  const apart = `the words of "${tt.title}" are in this title, but not together`;
+  if (core) add(35, `Core title match (${tt.title})`);
+  else if (tt.tier === 'adjacent') add(25, tt.exact ? `Adjacent title (${tt.title})` : `Close to a core title: ${apart}`);
+  else if (tt.tier === 'stretch') add(15, tt.exact ? `Stretch title (${tt.title})` : `Close to an adjacent title: ${apart}`);
+  else add(-20, 'Title is not on the target list');
 
   const bad = profile.title_exclude.find((w) => has(norm(title), norm(w)));
   if (bad) add(-40, `Title contains excluded word "${bad}"`);
@@ -148,12 +233,10 @@ export function prescreen(job, profile) {
   const remote = job.remote || /\bremote\b/i.test(job.location || '') || /\bremote\b/i.test(title);
   if (remote && profile.remote_ok) add(20, 'Remote, and client accepts remote');
   else if (loc) {
-    const hit = profile.locations.find((l) => {
-      const city = norm(l.name.split(',')[0]);
-      return city && city !== 'remote' && has(loc, city);
-    });
-    if (hit) add(20, `In target location (${hit.name})`);
-    else if (profile.locations.length) add(-20, `Location "${job.location}" is outside the target areas`);
+    const place = placeHit(job.location, profile.locations, profile.country);
+    if (place?.exact) add(20, `In target location (${place.name})`);
+    else if (place) add(12, `In the same area as a target location (${place.name})`);
+    else if (profile.locations.length) add(-10, `Location "${job.location}" is outside the target areas`);
   } else reasons.push({ sign: '!', text: 'Location not detected, check it' });
 
   // Freshness and competition
@@ -167,7 +250,8 @@ export function prescreen(job, profile) {
 
   // Skills
   if (desc && profile.skills.must.length) {
-    const hits = profile.skills.must.filter((s) => has(desc, norm(s)));
+    const words = desc.split(' ');
+    const hits = profile.skills.must.filter((s) => namesSkill(words, s));
     const ratio = hits.length / profile.skills.must.length;
     if (ratio >= 0.5) add(15, `JD names ${hits.length}/${profile.skills.must.length} must-have skills`);
     else if (ratio >= 0.25) add(7, `JD names ${hits.length}/${profile.skills.must.length} must-have skills`);

@@ -1,11 +1,11 @@
 // Logic tests for the extension's pure modules. Run: node tools/test.mjs
 import assert from 'node:assert/strict';
-import { normalizeProfile, extractJson, classify } from '../extension/lib/profile.js';
-import { prescreen, parsePosted, canonicalUrl, findDuplicate, yearsRequired } from '../extension/lib/score.js';
+import { normalizeProfile, extractJson, classify, readReply } from '../extension/lib/profile.js';
+import { prescreen, parsePosted, canonicalUrl, findDuplicate, yearsRequired, titleTier, placeHit, namesSkill, norm } from '../extension/lib/score.js';
 import { buildPlaybook, searchStats } from '../extension/lib/playbook.js';
 import { intakePrompt, vetPrompt, refinePrompt, brainBrief, scoringPrompt, correctionPrompt } from '../extension/lib/prompts.js';
 import { newClient } from '../extension/lib/store.js';
-import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals } from '../extension/lib/gptmodel.js';
+import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals, modelAsk, drifting } from '../extension/lib/gptmodel.js';
 import { applyParts } from '../extension/lib/apply.js';
 import { snapshot } from '../extension/lib/sync.js';
 import { startSweep, sweepStep, sweepSummary, pace } from '../extension/lib/sweep.js';
@@ -297,6 +297,202 @@ await test('scoring prompts and the connector snapshot', () => {
   assert.equal(snap.scoring_accuracy.real_gpt_scores_checked, 8);
   assert.equal(snap.jobs.at(-1).prescreen.predicted_gpt_verdict, gptClient.jobs.at(-1).screen.gpt.verdict);
   assert.equal(snapshot({ clients: [client] })[0].scoring_model, null);
+  assert.deepEqual([snap.jobs[0].applicants, snap.jobs[0].linkedin_labels], ['', '']);
+});
+
+// ---------- what one client's real vetting history showed (2026-11-28) ----------
+// The profile is the shape a real client GPT returned: titles as employers write them, but
+// skills written the way a résumé puts them, which never appear word for word in a posting.
+const civil = normalizeProfile({
+  country: 'United Kingdom', remote_ok: false,
+  titles: { core: ['Graduate Site Engineer', 'Site Engineer', 'Assistant Project Manager', 'Assistant Quantity Surveyor'],
+    adjacent: ['Project Engineer', 'Project Coordinator'], stretch: ['Assistant Site Manager', 'Section Engineer'] },
+  locations: ['Woking, Surrey', 'London, United Kingdom', 'Manchester, Greater Manchester', 'Bristol, United Kingdom'],
+  skills: { must: ['Site Supervision and Construction Delivery', 'Setting Out and Site Surveys', 'Construction Drawings and Specifications',
+    'Subcontractor and Workforce Coordination', 'Programme Monitoring and Progress Reporting', 'Health and Safety Compliance',
+    'CDM Regulations, COSHH and RAMS', 'Quality Assurance and Concrete Testing', 'Bill of Quantities and Cost Estimation'] },
+});
+const siteJd = 'We are a main contractor delivering residential schemes. As Site Engineer you will be responsible for setting out, managing subcontractors and '
+  + 'reviewing RAMS. You will check construction drawings, keep health and safety standards on site and carry out quality assurance of concrete works. '
+  + 'A degree in civil engineering and a CSCS card are required. You will report progress to the project manager every week.';
+const plantJd = 'Our chilled food factory needs a Site Services Engineer. You will carry out planned maintenance on refrigeration, HVAC and compressed air plant, '
+  + 'with fault finding on mechanical and electrical systems. You will follow health and safety procedures and keep the utilities running across three shifts. '
+  + 'Experience in an industrial maintenance role in food manufacturing is essential for this position.';
+
+await test('titles: the words of a target title scattered through another title count one list lower', () => {
+  const t = (title) => titleTier(title, civil.titles);
+  assert.deepEqual(t('Graduate Site Engineer - UK Wide'), { tier: 'core', title: 'Graduate Site Engineer', exact: true });
+  assert.deepEqual(t('Site Engineer (13572)'), { tier: 'core', title: 'Site Engineer', exact: true });
+  assert.deepEqual(t('Site Services Engineer'), { tier: 'adjacent', title: 'Site Engineer', exact: false }, 'a different job, though every word of "Site Engineer" is there');
+  assert.deepEqual(t('Civils Project Engineer'), { tier: 'adjacent', title: 'Project Engineer', exact: true });
+  assert.deepEqual(t('Project Delivery Engineer'), { tier: 'stretch', title: 'Project Engineer', exact: false });
+  assert.equal(t('Section and Structures Engineer').tier, 'none', 'a scattered stretch title is not a match at all');
+  assert.equal(t('Quantity Surveyor').tier, 'none');
+  assert.equal(signals({ title: 'Site Services Engineer' }, civil).title, 'adjacent', 'the scoring rules see the same thing');
+});
+
+await test('places: the county or region after a town counts, the country does not', () => {
+  const where = (loc) => placeHit(loc, civil.locations, civil.country);
+  assert.deepEqual(where('Greater London (On-site)'), { name: 'London, United Kingdom', exact: true });
+  assert.deepEqual(where('Surrey (On-site)'), { name: 'Woking, Surrey', exact: false });
+  assert.equal(where('Carlisle'), null);
+  assert.equal(where('Leeds, United Kingdom'), null, 'sharing the country is not being in the area');
+  assert.equal(placeHit('Houston, TX', [{ name: 'Austin, TX' }], 'United States'), null, 'a two-letter state code is not an area');
+  assert.equal(signals({ title: 'Site Engineer', location: 'Surrey (On-site)' }, civil).inLocation, true);
+  assert.equal(signals({ title: 'Site Engineer', location: 'Carlisle' }, civil).inLocation, false);
+});
+
+await test('skills written as on a résumé are still found in a posting', () => {
+  const found = (jd) => civil.skills.must.filter((s) => namesSkill(norm(jd).split(' '), s));
+  assert.deepEqual(found(siteJd), ['Site Supervision and Construction Delivery', 'Setting Out and Site Surveys', 'Construction Drawings and Specifications',
+    'Health and Safety Compliance', 'CDM Regulations, COSHH and RAMS', 'Quality Assurance and Concrete Testing']);
+  assert.deepEqual(found(plantJd), ['Health and Safety Compliance'], 'a factory maintenance role shares one skill with a construction client, not six');
+  const words = norm('Experience of cost estimating, site surveying and SQL. Excellent communicator.').split(' ');
+  assert.ok(namesSkill(words, 'Cost Estimation') && namesSkill(words, 'Site Surveys') && namesSkill(words, 'SQL'), 'word endings do not matter');
+  assert.ok(namesSkill(words, 'Estimation of Site Costs'), 'nor does the order, when most of the words are there');
+  assert.ok(!namesSkill(words, 'Excel') && !namesSkill(words, 'Programme Management') && !namesSkill(words, 'Site Supervision and Construction Delivery'), 'one shared word is not enough');
+});
+
+await test('the checklist ranks the way real vetting went', () => {
+  const job = (title, location, description = '') => prescreen({ title, company: 'Co', location, postedHours: 3, postedText: '3 hours ago', description }, civil);
+  const real = job('Site Engineer', 'London', siteJd);
+  const plant = job('Site Services Engineer', 'London', plantJd);
+  assert.equal(real.score, 100);
+  assert.ok(plant.score <= real.score - 25, `the look-alike title with the wrong work ranks well below: ${plant.score}`);
+  assert.ok(plant.reasons.some((r) => /not together/.test(r.text)) && plant.reasons.some((r) => /only 1\/9 must-have/.test(r.text)));
+  // An unlisted title was never approved in 35 tries, a core title outside the listed towns 3 times in 26.
+  const unlisted = job('Quantity Surveyor', 'London');
+  const farCore = job('Site Engineer', 'Carlisle');
+  assert.deepEqual([unlisted.score, unlisted.verdict], [40, 'borderline'], 'kept, but behind every listed title');
+  assert.ok(farCore.score > unlisted.score && farCore.verdict === 'vet', `core title elsewhere: ${farCore.score}`);
+  assert.equal(job('Quantity Surveyor', 'London', plantJd).verdict, 'skip', 'an unlisted title has to earn its slot through the description');
+  assert.equal(job('Site Engineer', 'Surrey (On-site)').score, 87, 'the same county as a target town is close, not outside');
+});
+
+await test('applicant counts and LinkedIn labels reach the scoring rules', () => {
+  const rules = normalizeModel({ scoring_model: { thresholds: { apply: 70, maybe: 50 }, factors: [
+    { name: 'Sector', weight: 50, looks_at: 'details', default_percent: 40, levels: [
+      { label: 'construction', percent: 100, match: ['construction', 'civil engineering'] },
+      { label: 'factory', percent: 0, match: ['food and beverage manufacturing'] } ] },
+    { name: 'Contract type', weight: 50, default_percent: 50, levels: [
+      { label: 'permanent', percent: 100, when: 'permanent_role' }, { label: 'contract', percent: 0, when: 'is contract' } ] } ],
+    caps: [{ label: 'crowded', max_score: 40, when: 'applicants_over:200' }] } });
+  assert.deepEqual(rules.warnings, []);
+  const base = { title: 'Site Engineer', company: 'Co', location: 'London', description: siteJd };
+  const score = (extra) => gptScore({ ...base, ...extra }, rules, civil);
+  assert.equal(score({ details: 'Seniority level: Entry level; Employment type: Full-time; Industries: Civil Engineering' }).raw, 100);
+  assert.equal(score({ details: 'Employment type: Contract; Industries: Food and Beverage Manufacturing' }).raw, 0);
+  assert.equal(score({ details: 'Industries: Construction', description: siteJd + ' This is a 6 month contract paid at a day rate.' }).raw, 50);
+  assert.equal(signals({ ...base, description: siteJd + ' You will prepare interim valuations.' }, civil).contract, false, 'surveying vocabulary is not a contract role');
+  // A search result only: nothing is known yet, so the defaults are used and the ceiling stays open.
+  const card = score({ description: '' });
+  assert.deepEqual([card.raw, card.best], [45, 100]);
+  assert.equal(score({ details: 'Industries: Construction', applicants: 'Over 200 applicants' }).raw, 40, '"over 200" is more than 200');
+  assert.equal(score({ details: 'Industries: Construction', applicants: 'Be among the first 25 applicants' }).raw, 100);
+  assert.equal(signals({ ...base, applicants: '200 applicants' }, civil).applicants, 200);
+});
+
+// ---------- replies as a GPT really sends them ----------
+const row = (id, verdict, fit) => ({ id, verdict, fit_score: fit, interview_odds: 'low', reason: 'r', resume_angle: 'a', risks: '' });
+const rulesObject = extractJson(modelReply).scoring_model;
+
+await test('readReply takes verdicts and scoring rules from one reply, however it is laid out', () => {
+  const both = { results: [row('J1', 'skip', 40), row('J2', 'apply', 80)], scoring_model: rulesObject };
+  const one = readReply('Here you go.\n```json\n' + JSON.stringify(both, null, 2) + '\n```\nAnything else?');
+  assert.deepEqual([one.vet.length, one.model.factors.length, one.profile, one.searches], [2, 6, null, null]);
+
+  // Two code blocks, with a footnote marker in the prose that is itself valid JSON.
+  const two = readReply('Verdicts [1]:\n```json\n' + JSON.stringify(both.results) + '\n```\nAnd my rules:\n```json\n' + JSON.stringify({ scoring_model: rulesObject }) + '\n```');
+  assert.deepEqual([two.vet.map((r) => r.id), !!two.model], [['J1', 'J2'], true]);
+
+  // Comments inside the JSON, which JSON does not allow and GPTs write anyway.
+  const noted = readReply('```json\n{\n  // my verdicts\n  "results": [ { "id": "J1", "verdict": "skip", "reason": "see https://example.com/a" } ], /* rules next */\n  "scoring_model": ' + JSON.stringify(rulesObject) + '\n}\n```');
+  assert.deepEqual([noted.vet[0].reason, !!noted.model], ['see https://example.com/a', true]);
+
+  // Cut off inside the rules: the verdicts are kept, half a model is never saved, and a stray
+  // object with "titles" in it is never taken for the client's search profile.
+  const cut = '```json\n{ "results": ' + JSON.stringify(both.results) + ', "scoring_model": { "thresholds": { "apply": 75 }, "factors": [ { "name": "Role", "weight": 30, "levels": [ { "label": "x", "percent": 100, "titles": ["site engineer"], "locations": ["London"] }, { "label": "y", "perc';
+  assert.deepEqual(readReply(cut), { profile: null, vet: both.results, searches: null, model: null });
+  // Cut off inside the verdicts: the complete ones are kept.
+  assert.deepEqual(readReply('[ ' + JSON.stringify(row('J1', 'maybe', 55)) + ', { "id": "J2", "verd').vet.map((r) => r.id), ['J1']);
+  // One verdict on its own, without the list around it.
+  assert.equal(readReply(JSON.stringify(row('J9', 'apply', 90))).vet[0].id, 'J9');
+  // A whole profile still imports, and prose-only replies say what went wrong.
+  assert.ok(readReply(reply).profile.titles.core.length === 2);
+  assert.throws(() => readReply('I could not open those links, sorry.'), /No JSON found/);
+  assert.throws(() => readReply('```json\n{ "results": [ { "id": "J1", "verdi'), /cut off/);
+});
+
+await test('the vetting prompt also asks a GPT how it scores, and one reply teaches the tool', () => {
+  const c = newClient('Ijaz');
+  c.profile = civil;
+  const add = (jid, title, location, description) => {
+    const j = { id: jid.toLowerCase(), jid, title, company: 'Co ' + jid, location, postedText: '3 hours ago', postedHours: 3, description, url: 'https://x.com/' + jid, capturedAt: Date.now(), status: 'captured',
+      applicants: 'Over 200 applicants', details: 'Employment type: Full-time; Industries: Construction' };
+    j.screen = screenJob(j, c);
+    c.jobs.push(j);
+    return j;
+  };
+  add('J1', 'Site Engineer', 'London', siteJd + ' ' + siteJd);
+  add('J2', 'Site Services Engineer', 'London', plantJd + ' ' + plantJd);
+  add('J3', 'Assistant Project Manager', 'Manchester', siteJd + ' ' + siteJd);
+  add('J4', 'Agent', 'Greater Manchester', '');
+  assert.equal(modelAsk(c), 'first');
+  const ask = vetPrompt(c, c.jobs);
+  assert.match(ask, /SECOND PART OF YOUR REPLY: HOW YOU SCORE/);
+  assert.match(ask, /1\. FACTORS\.[\s\S]*7\. THRESHOLDS\./);
+  assert.match(ask, /Applicants: Over 200 applicants\nLinkedIn labels: Employment type: Full-time; Industries: Construction/);
+  assert.match(ask, /contract_role, permanent_role/);
+  // The reply shape shown to the GPT is itself a reply the tool can read.
+  const shape = readReply(ask.slice(ask.lastIndexOf('```json'), ask.indexOf('\nJOBS\n')));
+  assert.ok(shape.vet.length === 1 && normalizeModel(shape.model).factors.length >= 2);
+  // With no ask, the reply is the plain list it always was.
+  assert.match(vetPrompt(c, c.jobs, null), /nothing else:\n\n```json\n\[\n  \{\n    "id"/);
+  assert.doesNotMatch(vetPrompt(c, c.jobs, null), /scoring_model/);
+
+  // The GPT answers both parts. The verdicts are recorded first, so "predicted" stays empty:
+  // the tool had no prediction of its own for these jobs.
+  const answer = '```json\n' + JSON.stringify({ results: [row('J1', 'apply', 82), row('J2', 'skip', 19), row('J3', 'maybe', 60), row('J4', 'maybe', 25)], scoring_model: rulesObject }, null, 1) + '\n```';
+  const done = applyParts(c, readReply(answer)).join(', ');
+  assert.match(done, /4 of 4 verdicts applied, scoring model saved \(5 factors\), predictions are off by [\d.]+ points on average over 3 checked/);
+  assert.ok(c.model && c.jobs.every((j) => j.vet.by === 'gpt' && j.vet.predicted === null));
+  assert.equal(c.calib.n, 3, 'the role without a description is not used to measure the rules');
+  assert.equal(modelAsk(c), null, 'nothing more is asked until new real scores disagree with the rules');
+
+  // Rules that cannot be used must not cost the verdicts that came with them.
+  const d = newClient('Dana');
+  d.profile = profile;
+  d.jobs.push({ id: 'a', jid: 'J1', title: 'Product Manager', company: 'Acme', location: 'Austin, TX', description: longJd, url: 'https://x.com/a', capturedAt: Date.now(), status: 'sent' });
+  const kept = applyParts(d, readReply(JSON.stringify({ results: [row('J1', 'apply', 80)], scoring_model: { thresholds: {}, factors: [] } }))).join(', ');
+  assert.match(kept, /1 of 1 verdicts applied, the scoring rules in the reply could not be used/);
+  assert.ok(d.jobs[0].status === 'approved' && !d.model);
+  assert.throws(() => applyParts(d, { model: { factors: [] } }), /no usable factors/);
+});
+
+await test('once the rules drift, the vetting prompt asks the GPT to correct them', () => {
+  // gptClient: 8 real scores, each 12 points under what the rules say, with one factor flagged.
+  assert.ok(drifting(gptClient));
+  assert.equal(modelAsk(gptClient), 'correct');
+  const waitingJob = gptClient.jobs.at(-1);
+  const ask = vetPrompt(gptClient, [waitingJob]);
+  assert.match(ask, /SECOND PART OF YOUR REPLY: CORRECT YOUR SCORING RULES/);
+  assert.match(ask, /Across the 8 roles you have really scored, those predictions are off by [\d.]+ points on average/);
+  assert.match(ask, /YOUR CURRENT RULES\n```json\n\{\n "scoring_model"/);
+  assert.equal((ask.match(/^### \w+: /gm) || []).length, 4, 'the four worst mismatches, not all of them');
+  assert.match(ask, /"results": \[\n    \{\n      "id"[\s\S]*"factor_scores"[\s\S]*"scoring_model": \{ "thresholds"/);
+  // The first set of rules is corrected as soon as it is seen to be off; a set that has already
+  // been rewritten is only questioned again once 5 new real scores are in.
+  const justWritten = { ...gptClient, modelAt: Date.now() + 60000 };
+  assert.equal(modelAsk({ ...justWritten, modelRounds: 0 }), 'correct');
+  assert.equal(modelAsk({ ...justWritten, modelRounds: 1 }), null);
+  assert.equal(modelAsk({ ...gptClient, modelRounds: 1 }), 'correct', '8 real scores since the rules were written');
+  // Asked three times at most for one set of rules, and not again once new rules have arrived.
+  gptClient.correctionAsks = 3;
+  assert.equal(modelAsk(gptClient), null);
+  const done = applyParts(gptClient, readReply(JSON.stringify({ results: [row(waitingJob.jid, 'apply', 80)], scoring_model: rulesObject }))).join(', ');
+  assert.match(done, /1 of 1 verdicts applied, scoring model saved/);
+  assert.deepEqual([gptClient.correctionAsks, gptClient.modelRounds, modelAsk(gptClient)], [0, 1, null]);
+  assert.ok(waitingJob.vet.predicted > 0, 'the prediction kept is the one made before the reply, under the old rules');
 });
 
 // ---------- the sweep, with Chrome and LinkedIn faked ----------
@@ -333,8 +529,10 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   const vetted = old('old0', 'Designer', 'Past Co', { url: 'https://example.com/0', description: 'x'.repeat(400), status: 'rejected' });
   const gone = old('old1', 'Product Owner', 'Gone Ltd', { url: 'https://www.linkedin.com/jobs/view/777/', status: 'maybe' });
   const fixable = old('old2', 'Senior Product Manager', 'Fixable Ltd', { url: 'https://www.linkedin.com/jobs/view/778/' });
-  sweeper.jobs.push(vetted, gone, fixable);
-  sweeper.seq = 4;
+  // A role queued by an earlier version: it has its description, but its applicant count and LinkedIn labels were never read.
+  const unlabelled = old('old3', 'Product Owner', 'Labels Ltd', { url: 'https://www.linkedin.com/jobs/view/779/', description: longJd + ' ' + longJd });
+  sweeper.jobs.push(vetted, gone, fixable, unlabelled);
+  sweeper.seq = 5;
   // LinkedIn's public endpoint, as measured: it refuses requests that overlap or come in a burst.
   // Here it refuses the first request for every id ending in 5, and any request that overlaps another.
   const asked = {};
@@ -348,17 +546,32 @@ await test('sweep reads every search first, then opens the strongest roles', asy
     inFlight--;
     if (id === '777') return { ok: true, status: 200, text: async () => '<p>No longer accepting applications</p>' };
     if (id.endsWith('5') && asked[id] === 1) return { ok: false, status: 429, text: async () => '' };
-    return { ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${longJd} ${longJd}</div>` };
+    // The parts of the real page the sweep reads (markup copied from a posting fetched on 2026-11-28).
+    return { ok: true, status: 200, text: async () => `<figure class="num-applicants__figure"><figcaption class="num-applicants__caption">
+            Be among the first 25 applicants
+          </figcaption></figure>
+<div class="show-more-less-html__markup">${longJd} ${longJd}</div>
+<li><h3 class="description__job-criteria-subheader">
+            Seniority level
+          </h3>
+          <span class="description__job-criteria-text description__job-criteria-text--criteria">
+            Not Applicable
+          </span></li>
+<li><h3 class="description__job-criteria-subheader">Employment type</h3>
+<span class="description__job-criteria-text description__job-criteria-text--criteria">
+              Full-time
+          </span></li>
+<li><h3 class="description__job-criteria-subheader">Industries</h3><span class="description__job-criteria-text">Software Development &amp; IT</span></li>` };
   };
   // What the caller is told to write to storage, and when.
   const saves = [];
   const hooks = { save: async () => { saves.push({ searchesLeft: sweeper.sweep.queue.length, tab: sweeper.sweep.tabId, repairsLeft: sweeper.sweep.repair.length }); } };
   try {
     assert.equal(startSweep(sweeper).searchesTotal, 3);
-    assert.deepEqual(sweeper.sweep.repair, ['old1', 'old2']);
+    assert.deepEqual(sweeper.sweep.repair, ['old1', 'old2', 'old3']);
     // Someone else has taken over (a side panel opened): the step does nothing at all.
     await sweepStep(sweeper, 5000, { stop: async () => true });
-    assert.deepEqual([sweeper.sweep.repair.length, sweeper.sweep.queue.length, saves.length, visited.length], [2, 3, 0, 0]);
+    assert.deepEqual([sweeper.sweep.repair.length, sweeper.sweep.queue.length, saves.length, visited.length], [3, 3, 0, 0]);
     for (let i = 0; i < 20 && sweeper.sweep.status === 'running'; i++) await sweepStep(sweeper, 5000, hooks);
   } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; pace.tabMs = 25000; }
   const sw = sweeper.sweep;
@@ -388,12 +601,17 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   // Repairs: the readable posting gets its description and a fresh score; the one that is gone
   // is tried once, counted, and dropped from repairs after a second miss.
   assert.ok(fixable.description.length > 300 && fixable.screen.gpt, 'a queued role without a description is repaired');
-  assert.deepEqual([gone.description, gone.repairTries, sw.repairTried, sw.repaired], ['', 1, 2, 1]);
+  assert.deepEqual([gone.description, gone.repairTries, sw.repairTried, sw.repaired], ['', 1, 3, 2]);
+  // Applicant counts and LinkedIn's labels are read from the same page, for new roles and for ones already waiting.
+  const labels = 'Employment type: Full-time; Industries: Software Development & IT';
+  assert.ok(found.every((j) => j.applicants === 'Be among the first 25 applicants' && j.details === labels), 'an empty label ("Not Applicable") is left out');
+  assert.deepEqual([fixable.details, unlabelled.details, unlabelled.applicants], [labels, labels, 'Be among the first 25 applicants']);
+  assert.equal(gone.details, undefined, 'a posting that could not be read is asked again next time');
   assert.equal(vetted.description.length, 400);
   const summary = sweepSummary(sweeper);
-  assert.deepEqual([summary.requests_linkedin_refused, summary.descriptions_repair_attempted, summary.descriptions_repaired, summary.job_pages_read], [4, 2, 1, 40]);
+  assert.deepEqual([summary.requests_linkedin_refused, summary.descriptions_repair_attempted, summary.descriptions_repaired, summary.job_pages_read], [4, 3, 2, 40]);
   assert.equal(summary.search_pages_unread, 1);
-  assert.deepEqual(startSweep(sweeper).repair, ['old1'], 'a second sweep tries the missing posting once more');
+  assert.deepEqual(startSweep(sweeper).repair, ['old1'], 'a second sweep tries the missing posting once more, and no longer the roles whose labels are now known');
   gone.repairTries = 2;
   assert.deepEqual(startSweep(sweeper).repair, []);
   // Nothing can stay "running" for ever: a sweep left unfinished for 20 minutes is closed.

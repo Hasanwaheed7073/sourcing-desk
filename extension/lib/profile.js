@@ -138,14 +138,116 @@ function scan(s) {
   return undefined;
 }
 
+// ---------- reading a whole pasted reply ----------
+// A real reply is rarely one tidy JSON block. A GPT may split its answer over two code blocks,
+// put comments inside the JSON, or be cut off before the end. So every JSON value in the
+// reply is collected and each is used for what it is.
+
+// Removes // and /* */ comments that are outside strings.
+function stripComments(s) {
+  let out = '', inStr = false, esc = false;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (inStr) {
+      out += ch;
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+    } else if (ch === '"') { inStr = true; out += ch; }
+    else if (ch === '/' && s[i + 1] === '/') { while (i < s.length && s[i] !== '\n') i++; out += '\n'; }
+    else if (ch === '/' && s[i + 1] === '*') { const end = s.indexOf('*/', i + 2); i = end < 0 ? s.length : end + 1; }
+    else out += ch;
+  }
+  return out;
+}
+
+function parseLoose(span) {
+  const tidy = (t) => t.replace(/,\s*([}\]])/g, '$1');
+  for (const attempt of [() => tidy(span), () => tidy(stripComments(span))]) {
+    try {
+      const v = JSON.parse(attempt());
+      if (v && typeof v === 'object' && (Array.isArray(v) ? v.length : Object.keys(v).length)) return v;
+      return undefined;
+    } catch { /* try the next reading */ }
+  }
+  return undefined;
+}
+
+// Every JSON object or array in `s`, outermost first. `nested` marks a value found inside a
+// larger one that could not be read (cut off, or broken): a fragment, not a whole answer.
+function valuesIn(s) {
+  const out = [];
+  let brokenUntil = -1;
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] !== '{' && s[i] !== '[') continue;
+    let depth = 0, inStr = false, esc = false, end = -1;
+    for (let j = i; j < s.length; j++) {
+      const ch = s[j];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === '\\') esc = true;
+        else if (ch === '"') inStr = false;
+        continue;
+      }
+      if (ch === '"') inStr = true;
+      else if (ch === '{' || ch === '[') depth++;
+      else if ((ch === '}' || ch === ']') && --depth === 0) { end = j; break; }
+    }
+    if (end < 0) { brokenUntil = s.length; continue; } // never closed: the reply was cut off here
+    const v = parseLoose(s.slice(i, end + 1));
+    if (v === undefined) { brokenUntil = Math.max(brokenUntil, end); continue; }
+    out.push({ value: v, nested: i < brokenUntil });
+    i = end;
+  }
+  return out;
+}
+
+export function jsonValues(text) {
+  const src = String(text || '');
+  const plain = (t) => t.replace(/[“”]/g, '"').replace(/[‘’]/g, "'");
+  const read = (t) => { const v = valuesIn(t); return v.length ? v : valuesIn(plain(t)); };
+  const fenced = [...src.matchAll(/```[a-zA-Z]*\s*([\s\S]*?)(?:```|$)/g)].flatMap((m) => read(m[1]));
+  return fenced.length ? fenced : read(src);
+}
+
+// What a pasted reply carries: { profile, vet, searches, model }, any of them null.
+// Throws when the reply holds no JSON at all.
+export function readReply(text) {
+  const values = jsonValues(text);
+  if (!values.length) {
+    const src = String(text || '');
+    const cut = /[{[]/.test(src) && (src.match(/[{[]/g) || []).length > (src.match(/[}\]]/g) || []).length;
+    throw new Error(cut ? 'That reply was cut off before its JSON ended. In the GPT press Continue generating, then copy the whole reply again.'
+      : 'No JSON found in that text. Copy the whole GPT reply, including the code block.');
+  }
+  const out = { profile: null, vet: null, searches: null, model: null };
+  const seen = new Set();
+  for (const { value, nested } of values) {
+    const p = classify(value);
+    // A fragment of a broken reply is trusted for verdict rows and scoring rules only: a stray
+    // object that happens to have "titles" in it must never replace the client's search profile.
+    if (nested) { p.profile = null; p.searches = null; }
+    for (const row of p.vet || []) {
+      const id = String(row.id).trim().toLowerCase();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      (out.vet ||= []).push(row);
+    }
+    for (const k of ['profile', 'searches', 'model']) if (!out[k] && p[k]) out[k] = p[k];
+  }
+  return out;
+}
+
 // A pasted reply can carry a profile, a scoring model, vetting verdicts, extra searches, or a mix.
 export function classify(data) {
   const out = { profile: null, vet: null, searches: null, model: null };
-  const isVetRow = (r) => r && typeof r === 'object' && r.id != null && r.verdict != null;
+  const isVetRow = (r) => r && typeof r === 'object' && !Array.isArray(r) && r.id != null && r.verdict != null;
   if (Array.isArray(data)) {
     if (data.some(isVetRow)) out.vet = data.filter(isVetRow);
     return out;
   }
+  // One verdict on its own, as a GPT may answer a batch of one (or what is left of a cut-off list).
+  if (isVetRow(data)) { out.vet = [data]; return out; }
   for (const k of ['results', 'vetting', 'verdicts', 'jobs']) {
     if (Array.isArray(data[k]) && data[k].some(isVetRow)) out.vet = data[k].filter(isVetRow);
   }

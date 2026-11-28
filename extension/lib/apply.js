@@ -24,21 +24,17 @@ function factorPoints(v) {
 // the client's GPT) or 'brain'. Only the GPT's own scores are used to tune the predictions.
 export function applyParts(c, parts, by = 'gpt') {
   const done = [];
+  const now = Date.now();
+  let changed = false, newRules = false, scored = 0;
   if (parts.profile) {
     c.profile = normalizeProfile(parts.profile);
-    c.profileUpdatedAt = Date.now();
+    c.profileUpdatedAt = now;
     if (c.profile.client_name && /^new client$/i.test(c.name)) c.name = c.profile.client_name;
-    rescore(c);
+    changed = true;
     done.push('search profile updated');
   }
-  if (parts.model) {
-    c.model = normalizeModel(parts.model);
-    c.modelAt = Date.now();
-    delete c.calib; // a correction learned for the old rules does not carry over to new ones
-    learn(c);
-    rescore(c);
-    done.push(`scoring model saved (${c.model.factors.length} factors)`);
-  }
+  // Verdicts are recorded before any new scoring rules in the same reply are taken in, so
+  // "predicted" stays what the tool really expected before it saw the answer.
   if (parts.vet) {
     let n = 0;
     for (const r of parts.vet) {
@@ -55,16 +51,34 @@ export function applyParts(c, parts, by = 'gpt') {
         predicted: j.screen?.gpt ? j.screen.score : null,
         factors: factorPoints(r.factor_scores ?? r.factors),
       };
-      j.vettedAt = Date.now();
+      j.vettedAt = now;
       n++;
     }
+    scored = n;
     done.push(`${n} of ${parts.vet.length} verdicts applied`);
-    if (n && c.model && by === 'gpt') {
-      const cal = learn(c);
-      rescore(c);
-      if (cal?.n >= 3) done.push(`predictions are off by ${cal.mae} points on average over ${cal.n} checked`);
+  }
+  if (parts.model) {
+    try {
+      const rounds = c.model ? (c.modelRounds || 0) + 1 : 0; // how many times these rules have been rewritten
+      c.model = normalizeModel(parts.model);
+      c.modelAt = now;
+      c.modelRounds = rounds;
+      c.correctionAsks = 0;
+      delete c.calib; // a correction learned for the old rules does not carry over to new ones
+      newRules = true;
+      done.push(`scoring model saved (${c.model.factors.length} factors)`);
+    } catch (e) {
+      // Unusable rules must not cost the verdicts that came in the same reply.
+      if (!done.length && !parts.searches) throw e;
+      done.push('the scoring rules in the reply could not be used, so the earlier ones stay');
     }
   }
+  if (c.model && (newRules || (scored && by === 'gpt'))) {
+    const cal = learn(c);
+    changed = true;
+    if (cal?.n >= 3) done.push(`predictions are off by ${cal.mae} points on average over ${cal.n} checked`);
+  }
+  if (changed) rescore(c);
   if (parts.searches) {
     let n = 0;
     for (const s of parts.searches) {

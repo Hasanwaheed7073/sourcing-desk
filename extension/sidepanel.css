@@ -104,6 +104,7 @@ details summary { cursor: pointer; }
 .reasons .neg::before { content: "−"; color: var(--neg); }
 .reasons .unk::before { content: "?"; color: var(--amber); }
 .reasons .mid::before { content: "~"; color: var(--muted); }
+.nodesc { color: var(--neg); }
 .factor { padding: 5px 0 0; }
 .factor .bar.thin { height: 4px; margin: 3px 0 2px; }
 .rules { padding: 8px 0 0; }

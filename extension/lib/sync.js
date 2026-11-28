@@ -42,6 +42,7 @@ export function snapshot(S) {
       }),
       jobs: c.jobs.filter((j) => j.capturedAt >= since).slice(-150).map((j) => ({
         jid: j.jid, title: j.title, company: j.company, location: j.location, postedText: j.postedText, postedHours: j.postedHours,
+        applicants: j.applicants || '', linkedin_labels: j.details || '',
         url: j.url, status: j.status, capturedAt: j.capturedAt, source: j.source || 'user', found_by_search: label[j.searchId] || null,
         prescreen: j.screen ? { score: j.screen.score, verdict: j.screen.verdict, reasons: j.screen.reasons.map((r) => r.sign + ' ' + r.text),
           ...(j.screen.gpt ? { predicted_gpt_verdict: j.screen.gpt.verdict } : {}) } : null,

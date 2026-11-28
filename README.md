@@ -19,14 +19,14 @@ Each client needs a GPT project that already holds their résumé and preference
 
 1. **All clients → Add client.** On the **Client** tab paste the link to their GPT project.
 2. **Build the search.** Client tab → **Copy intake prompt** → send it in the GPT project → copy the GPT's whole reply → **Paste GPT reply**. This creates the search profile: titles, locations, exclusions, target employers.
-3. **Teach it the GPT's scoring.** Client tab → **Copy scoring questions** → send in the same GPT project → paste the reply back. From now on every job shows *"GPT would give ~82"*, the score that GPT would most likely give, with the breakdown.
+3. **Teach it the GPT's scoring.** Nothing to do. The first vetting prompt (see below) also asks the GPT how it scores, and the GPT's reply teaches the extension. From then on every job shows *"GPT would give ~82"*, the score that GPT would most likely give, with the breakdown. To have this before the first sweep, use Client tab → **Copy scoring questions** and paste the reply back.
 
 If a teammate already set the client up, skip steps 2 and 3: they press **Share setup with a teammate** on the Client tab and send you the file, and you add it with **All clients → Import client**.
 
 ### Every day, per client
 
-1. **Sweep.** Today tab → **Sweep now**. You must be signed in to LinkedIn in the same Chrome. It reads the last-24-hours searches in a background tab, ranks every result, and queues the 40 strongest with their full descriptions. It takes a few minutes. A role whose description could not be fetched is queued without one and tried again by the next sweep.
-2. **Vet.** Jobs tab → **Copy vetting prompt** → send in the client's GPT project → **Paste verdicts**. Each prompt carries the 6 strongest waiting jobs. Repeat until the daily target is reached.
+1. **Sweep.** Today tab → **Sweep now**. You must be signed in to LinkedIn in the same Chrome. It reads the last-24-hours searches in a background tab, ranks every result, and queues the 40 strongest with their full descriptions, how many people have applied, and LinkedIn's own labels (employment type, seniority, industry). It takes a few minutes. A role whose description could not be fetched is queued without one and tried again by the next sweep.
+2. **Vet.** Jobs tab → **Copy vetting prompt** → send in the client's GPT project → copy the GPT's **whole** reply → **Paste GPT reply**. Each prompt carries the 6 strongest waiting jobs; a job without a description goes last. Repeat until the daily target is reached. The same paste also takes in the GPT's scoring rules whenever the prompt asked for them: with the first batch, and again later if the predictions drift from the GPT's real scores.
 3. **Hand over.** Jobs tab → **Copy approved as table** and paste into your tracker.
 4. **End of day (optional).** Client tab → **Copy debrief prompt**. The GPT's reply tightens tomorrow's search.
 
@@ -36,15 +36,16 @@ All data stays in your own browser (`chrome.storage.local`). Nothing is shared b
 
 ## How the score works
 
-Without a scoring model, jobs are ranked by a general checklist (title, location, freshness, skills). That number is only a rough filter and will not match the GPT.
+Without a scoring model, jobs are ranked by a general checklist (title, location, freshness, skills). That number is only a rough filter and will not match the GPT. On the first six jobs one client's real GPT scored, the checklist said 85, 85, 75, 60, 50, 50 and the GPT said 19, 54, 76, 25, 56, 63, approving none. The checklist's weights were then reset from that client's 91 vetted roles: a title on the target list was approved 10 times in 56, a title not on it 0 times in 35, so an unlisted title now ranks below every listed one and needs a matching description to be sent at all.
 
 With a scoring model, the number is a prediction of that client's GPT:
 
-- **The GPT writes its own rules.** The scoring questions ask it for the factors behind its 0-100 fit score, the weight of each, the situations it tells apart inside each factor (which industries get full points, which get none), its hard blockers, its caps, and the scores from which it says apply or maybe.
-- **The extension runs those rules on every job** using plain text matching and built-in tests: posting age, years of experience asked for, salary, visa sponsorship offered or refused, remote or on site, and the title and location lists in the search profile.
+- **The GPT writes its own rules.** It is asked for the factors behind its 0-100 fit score, the weight of each, the situations it tells apart inside each factor (which industries get full points, which get none), its hard blockers, its caps, and the scores from which it says apply or maybe. The question rides along with the first vetting prompt, so nobody has to remember a separate step.
+- **The extension runs those rules on every job** using plain text matching and built-in tests: posting age, number of applicants, years of experience asked for, salary, visa sponsorship offered or refused, contract or permanent, remote or on site, LinkedIn's own labels for the posting, and the title and location lists in the search profile.
 - **It knows what it does not know.** A job seen only as a search result has no description yet, so the factors that need one are counted at their default and the job keeps its best possible score. It is only dropped when even that best case cannot reach "maybe".
 - **It checks itself against the real GPT.** Every time you paste verdicts, the real fit scores are compared with the predictions. From 3 real scores on, a correction is fitted and all waiting jobs are re-scored. The Client tab shows how far off the predictions are on average and how often the apply-or-not call matches.
-- **It tells you when the rules have drifted.** The vetting prompt asks the GPT for its points per factor, so the extension can see which factor it gets wrong. **Copy correction prompt** sends the GPT its own rules with the worst mismatches, and its reply replaces the rules.
+- **It gets its rules corrected when they have drifted.** The vetting prompt asks the GPT for its points per factor, so the extension can see which factor it gets wrong. When the real scores show the rules are off, the next vetting prompt shows the GPT its own rules with the worst mismatches and asks for corrected ones in the same reply. The first set of rules is corrected as soon as that shows; a corrected set is only questioned again after 5 new real scores. (**Copy correction prompt** on the Client tab does the same on its own.)
+- **It reads replies as GPTs really write them.** Verdicts and rules in one block or in two, comments inside the JSON, a reply cut off half-way: whatever arrived whole is used, half a set of rules is never saved, and a broken reply can never overwrite the search profile.
 
 Only verdicts pasted from the client's GPT are used for this. Verdicts recorded by the brain connector are kept apart.
 

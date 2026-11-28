@@ -33,10 +33,11 @@ export function startSweep(c) {
   const queue = sweepSearches(c.profile);
   c.sweep = queue.length
     ? { status: 'running', startedAt: Date.now(), queue, pending: [], searchesTotal: queue.length, seen: 0, added: 0, skipped: 0, opened: 0, repaired: 0, note: '',
-      // Jobs already waiting in the queue without a usable description get it fetched first.
+      // Jobs already waiting in the queue without a usable description get it fetched first, and
+      // so do waiting jobs captured before applicant counts and LinkedIn's labels were read.
       // A posting that gave nothing on two earlier sweeps has usually been taken down, so it is left alone.
       repair: c.jobs.filter((j) => ['captured', 'sent', 'maybe'].includes(j.status) && j.capturedAt > Date.now() - 3 * 864e5 && linkedInId(j.url)
-        && badDescription(j.description) && (j.repairTries || 0) < 2).map((j) => j.id).slice(0, 45) }
+        && (badDescription(j.description) || (j.details == null && j.status !== 'maybe')) && (j.repairTries || 0) < 2).map((j) => j.id).slice(0, 45) }
     : { status: 'error', startedAt: Date.now(), finishedAt: Date.now(), queue: [], pending: [], seen: 0, added: 0, skipped: 0, opened: 0, note: 'This client has no search profile with titles yet.' };
   return c.sweep;
 }
@@ -99,22 +100,32 @@ export const badDescription = (d) => !d || d.length < 300 || JUNK.test(d);
 
 // The public copy of a LinkedIn posting. `refused` is true when LinkedIn turned the request
 // away for arriving too fast (HTTP 429), which is worth another try; anything else is not.
-async function publicDescription(id) {
+// Besides the description it carries two things the client's GPT weighs: how many people have
+// applied ("Over 200 applicants"), and LinkedIn's own labels for the posting (seniority level,
+// employment type, industries), kept as one line in `details`.
+export async function publicDescription(id) {
+  const none = { text: '', applicants: '', details: '' };
   try {
     const res = await fetch('https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/' + id, { credentials: 'omit', signal: AbortSignal.timeout(12000) });
-    if (res.status === 429 || res.status === 999) return { text: '', refused: true };
-    if (!res.ok) return { text: '', refused: false };
-    const m = (await res.text()).match(/show-more-less-html__markup[^>]*>([\s\S]*?)<\/div>/);
-    if (!m) return { text: '', refused: false };
+    if (res.status === 429 || res.status === 999) return { ...none, refused: true };
+    if (!res.ok) return { ...none, refused: false };
+    const html = await res.text();
     const ent = { amp: '&', lt: '<', gt: '>', quot: '"', nbsp: ' ', '#39': "'" };
-    return { refused: false, text: m[1].replace(/<\s*(br|\/p|\/li|\/h\d)\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&(amp|lt|gt|quot|nbsp|#39);/g, (_, k) => ent[k])
-      .replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim().slice(0, 9000) };
-  } catch { return { text: '', refused: false }; }
+    const plain = (s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/&(amp|lt|gt|quot|nbsp|#39);/g, (_, k) => ent[k]).replace(/\s+/g, ' ').trim();
+    const applicants = plain((html.match(/num-applicants__caption[^>]*>([\s\S]*?)</) || [])[1]).slice(0, 60);
+    const details = [...html.matchAll(/description__job-criteria-subheader[^>]*>([\s\S]*?)<\/h3>\s*<span[^>]*>([\s\S]*?)<\/span>/g)]
+      .map((x) => [plain(x[1]), plain(x[2])]).filter(([k, v]) => k && v && !/^not applicable$/i.test(v)).map(([k, v]) => `${k}: ${v}`).join('; ').slice(0, 300);
+    const m = html.match(/show-more-less-html__markup[^>]*>([\s\S]*?)<\/div>/);
+    const text = !m ? '' : m[1].replace(/<\s*(br|\/p|\/li|\/h\d)\s*\/?>/gi, '\n').replace(/<[^>]+>/g, '').replace(/&(amp|lt|gt|quot|nbsp|#39);/g, (_, k) => ent[k])
+      .replace(/[ \t]+/g, ' ').replace(/\n\s*\n\s*\n+/g, '\n\n').trim().slice(0, 9000);
+    return { refused: false, text, applicants, details };
+  } catch { return { ...none, refused: false }; }
 }
 
 const linkedInId = (url) => (String(url || '').match(/linkedin\.com\/jobs\/view\/(?:[^/]*-)?(\d+)/) || [])[1] || '';
 
-// The description of one LinkedIn job from its public copy, or '' when there is none.
+// What the public copy of one LinkedIn job says: { description, applicants, details }.
+// The description is '' when there is none.
 // - One request at a time. Measured on 2026-11-28: three within a second had about half
 //   refused, one roughly every 1.6 seconds had none refused. A refused request is retried
 //   after a pause, and the rest of the sweep leaves a longer gap.
@@ -132,7 +143,7 @@ async function readJob(id, sw, hooks) {
     await hooks.stop?.(); // an extension call during the long pause, which also keeps the background worker awake
     got = await publicDescription(id);
   }
-  return badDescription(got.text) ? '' : got.text;
+  return { description: badDescription(got.text) ? '' : got.text, applicants: got.applicants || '', details: got.details || '' };
 }
 
 async function go(tabId, url) {
@@ -196,10 +207,12 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
         const repairId = sw.repair.shift();
         const job = c.jobs.find((x) => x.id === repairId);
         if (!job) continue;
-        const description = await readJob(linkedInId(job.url), sw, hooks);
+        const read = await readJob(linkedInId(job.url), sw, hooks);
         sw.repairTried = (sw.repairTried || 0) + 1;
-        if (description) {
-          job.description = description;
+        if (read.applicants) job.applicants = read.applicants;
+        if (read.description) {
+          job.description = read.description;
+          job.details = read.details; // '' when the posting has no labels, so it is not asked for again
           job.screen = screenJob(job, c);
           sw.repaired++;
         } else job.repairTries = (job.repairTries || 0) + 1; // after two misses a later sweep stops trying
@@ -240,12 +253,12 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
           continue;
         }
         const card = sw.pending.shift();
-        const desc = await readJob(card.id, sw, hooks);
+        const read = await readJob(card.id, sw, hooks);
         sw.opened++;
         const j = {
           url: canonicalUrl(`https://www.linkedin.com/jobs/view/${card.id}/`),
           title: card.title, company: card.company || '', location: card.location || '',
-          postedText: card.postedText || '', applicants: '', description: desc,
+          postedText: card.postedText || '', applicants: read.applicants, details: read.details, description: read.description,
         };
         j.postedHours = parsePosted(j.postedText);
         j.remote = /\bremote\b/i.test(j.location);

@@ -1,13 +1,13 @@
 import { load, save, newClient } from './lib/store.js';
-import { normalizeProfile, extractJson, classify } from './lib/profile.js';
+import { normalizeProfile, readReply } from './lib/profile.js';
 import { parsePosted, canonicalUrl, findDuplicate } from './lib/score.js';
 import { buildPlaybook, searchStats, GROUPS } from './lib/playbook.js';
 import { intakePrompt, vetPrompt, refinePrompt, brainBrief, scoringPrompt, correctionPrompt } from './lib/prompts.js';
 import { extractJob } from './lib/extract.js';
 import { emptySync, newToken, museSetupMessage, baseUrl } from './lib/sync.js';
 import { applyParts, runSync } from './lib/apply.js';
-import { startSweep, sweepRunning, sweepStep } from './lib/sweep.js';
-import { screenJob, rescore, exportModel } from './lib/gptmodel.js';
+import { startSweep, sweepRunning, sweepStep, badDescription } from './lib/sweep.js';
+import { screenJob, rescore, exportModel, modelAsk, drifting } from './lib/gptmodel.js';
 
 const inExtension = typeof chrome !== 'undefined' && !!chrome.tabs;
 const BATCH = 6;
@@ -176,9 +176,11 @@ function runSearch(c, s) {
 function importReply(text) {
   const c = cur();
   if (!c) throw new Error('Create or pick a client first.');
-  const parts = classify(extractJson(text));
+  const parts = readReply(text);
   const done = applyParts(c, parts);
   if (!done.length) throw new Error('That JSON is not a profile, scoring model, vetting result or search list.');
+  // The reply was meant to carry scoring rules, but they did not arrive whole.
+  if (!parts.model && /"scoring_model"/.test(text)) done.push('the scoring rules were cut off, so the next vetting prompt asks for them again');
   if (parts.vet) { V.tab = 'jobs'; V.filter = 'approved'; }
   else if (parts.model) V.tab = 'client';
   return done.join(', ');
@@ -268,15 +270,31 @@ function jobDialog(c, data, note) {
   refresh();
 }
 
-// Most promising first: the jobs the GPT is most likely to approve reach it soonest.
-const byScore = (a, b) => (b.screen?.score ?? 0) - (a.screen?.score ?? 0) || b.capturedAt - a.capturedAt;
+// Most promising first: the jobs the GPT is most likely to approve reach it soonest. A job
+// whose description could not be read goes last, because the GPT cannot judge it (a slot spent
+// on one came back "the job description is missing").
+const readable = (j) => (badDescription(j.description) ? 0 : 1);
+const byScore = (a, b) => readable(b) - readable(a) || (b.screen?.score ?? 0) - (a.screen?.score ?? 0) || b.capturedAt - a.capturedAt;
 
-function copyVetBatch(c) {
+// The jobs the next vetting prompt carries. Jobs without a description never ride along with
+// jobs that have one: they wait (the next sweep tries to read them again) and are only sent
+// once nothing else is left.
+function nextBatch(c) {
   const fresh = c.jobs.filter((j) => j.status === 'captured' && needsVet(j));
   const pool = (fresh.length ? fresh : c.jobs.filter((j) => j.status === 'sent')).sort(byScore);
-  const batch = pool.slice(0, BATCH);
+  const ready = pool.filter(readable);
+  return (ready.length ? ready : pool).slice(0, BATCH);
+}
+
+function copyVetBatch(c) {
+  const batch = nextBatch(c);
   if (!batch.length) return toast('Nothing waiting for vetting', true);
-  copy(vetPrompt(c, batch), `Vetting prompt for ${batch.length} job${batch.length === 1 ? '' : 's'} copied. Paste it into the client's GPT.`);
+  // The same prompt also asks the GPT how it scores (or to correct its rules) when that is due.
+  const ask = modelAsk(c);
+  const also = ask === 'first' ? ' It also asks the GPT how it scores, so copy its whole reply back.'
+    : ask === 'correct' ? ' It also asks the GPT to correct its scoring rules, so copy its whole reply back.' : '';
+  copy(vetPrompt(c, batch, ask), `Vetting prompt for ${batch.length} job${batch.length === 1 ? '' : 's'} copied. Paste it into the client's GPT.${also}`);
+  if (ask === 'correct') c.correctionAsks = (c.correctionAsks || 0) + 1;
   batch.forEach((j) => { j.status = 'sent'; });
   commit();
 }
@@ -318,14 +336,19 @@ function coach(c, pb, stats, t) {
     return { title: 'Start with the intake', body: 'Copy the intake prompt into this client\'s GPT project, then paste the reply back here. That builds the whole search.',
       actions: [['Copy intake prompt', () => { copy(intakePrompt(c), 'Intake prompt copied. Send it in the client\'s GPT.'); }, 'primary'], ['Paste GPT reply', () => pasteDialog()]] };
   }
-  if (!c.model && !c.modelLater) {
+  // With jobs already waiting, the vetting prompt itself asks the GPT how it scores, so there
+  // is no separate step to remember. The scoring questions on their own are for a client with
+  // nothing to vet yet: the first sweep is then ranked the GPT's way from the start.
+  if (!c.model && !c.modelLater && !t.pending) {
     return { title: 'Teach it how this GPT scores', body: 'One more prompt for the client\'s GPT. Its answer lets every job show the score that GPT would most likely give, so only the strong ones are sent for vetting.',
       actions: [['Copy scoring questions', () => copy(scoringPrompt(c), 'Scoring questions copied. Send them in the client\'s GPT.'), 'primary'], ['Paste GPT reply', () => pasteDialog()],
         ['Later', () => { c.modelLater = true; commit(); }]] };
   }
-  if (t.pending >= BATCH || (t.pending > 0 && t.approved + t.pending >= c.dailyTarget)) {
-    return { title: `Vet the ${t.pending} waiting job${t.pending === 1 ? '' : 's'}`, body: 'Clear the queue before sourcing more. The verdicts tell you which searches are paying off.',
-      actions: [['Copy vetting prompt', () => copyVetBatch(c), 'primary'], ['Paste verdicts', () => pasteDialog()]] };
+  const learns = { first: ' This prompt also asks the GPT how it scores. From then on every job shows the score that GPT would most likely give.',
+    correct: ' This prompt also asks the GPT to correct its scoring rules, because the predictions have drifted from its real scores.' }[modelAsk(c)] || '';
+  if (t.pending >= BATCH || (t.pending > 0 && t.approved + t.pending >= c.dailyTarget) || (t.pending > 0 && !c.model)) {
+    return { title: `Vet the ${t.pending} waiting job${t.pending === 1 ? '' : 's'}`, body: 'Clear the queue before sourcing more. The verdicts tell you which searches are paying off.' + learns,
+      actions: [['Copy vetting prompt', () => copyVetBatch(c), 'primary'], ['Paste GPT reply', () => pasteDialog()]] };
   }
   if (t.approved >= c.dailyTarget) {
     return { title: 'Target hit for today', body: 'Run the debrief so tomorrow\'s searches learn from today\'s approvals and rejections.',
@@ -339,7 +362,7 @@ function coach(c, pb, stats, t) {
   }
   if (t.pending > 0) {
     return { title: `Vet the ${t.pending} waiting job${t.pending === 1 ? '' : 's'}`, body: 'Every search has been run once today.',
-      actions: [['Copy vetting prompt', () => copyVetBatch(c), 'primary'], ['Paste verdicts', () => pasteDialog()]] };
+      actions: [['Copy vetting prompt', () => copyVetBatch(c), 'primary'], ['Paste GPT reply', () => pasteDialog()]] };
   }
   const resweep = pb.find((s) => /^Re-sweep/.test(s.label));
   return { title: 'All searches run, still short', body: 'Re-sweep for posts from the last few hours, or ask the brain for new angles based on what has been approved so far.',
@@ -353,7 +376,7 @@ function accuracy(c) {
   if (cal.n < 3) return { text: `Checked against ${cal.n} real GPT score${cal.n === 1 ? '' : 's'} so far. It starts correcting itself at 3.`, drifting: false };
   const before = cal.maeRaw > cal.mae + 1 ? ` (${cal.maeRaw} before it corrected itself)` : '';
   return { text: `Checked against ${cal.n} real GPT scores: predictions are off by ${cal.mae} points on average${before}${cal.agree != null ? `, and the apply-or-not call matches ${cal.agree}% of the time` : ''}.`,
-    drifting: cal.n >= 5 && (cal.maeRaw > 12 || (cal.drift || []).length > 0) };
+    drifting: drifting(c) };
 }
 
 function scoringCard(c) {
@@ -362,7 +385,7 @@ function scoringCard(c) {
   if (!m) {
     return el('section', { class: 'card' },
       el('h3', { text: 'Teach it how this client\'s GPT scores' }),
-      el('p', { class: 'muted', text: 'Until this is done, jobs are ranked by a general checklist, which is why the numbers do not match the GPT. Ask the GPT how it scores roles for this client and paste its answer. From then on every job shows the score that GPT would most likely give, before you send it.' }),
+      el('p', { class: 'muted', text: 'Until this is done, jobs are ranked by a general checklist, which is why the numbers do not match the GPT. You do not have to do anything extra: the next vetting prompt asks the GPT how it scores, and its reply teaches the tool. To do it before any job is vetted, use the two buttons below. From then on every job shows the score that GPT would most likely give, before you send it.' }),
       el('ol', { class: 'steps' },
         el('li', {}, 'Copy the scoring questions and send them in this client\'s GPT project.'),
         el('li', {}, 'Copy the GPT\'s whole reply and paste it back here.')),
@@ -385,7 +408,7 @@ function scoringCard(c) {
   return el('section', { class: 'card' },
     el('div', { class: 'row' }, el('h3', { class: 'grow', text: 'How this client\'s GPT scores' }),
       el('span', { class: 'muted small', text: `apply from ${m.thresholds.apply} · maybe from ${m.thresholds.maybe}` })),
-    el('p', { class: acc.drifting ? 'warn' : 'muted small', text: acc.text + (acc.drifting ? ' The rules have drifted from how the GPT really scores: copy the correction prompt and send it to the GPT.' : '') }),
+    el('p', { class: acc.drifting ? 'warn' : 'muted small', text: acc.text + (acc.drifting ? ' The rules have drifted from how the GPT really scores. ' + (modelAsk(c) === 'correct' ? 'The next vetting prompt asks the GPT to correct them.' : 'After a few more real scores the vetting prompt asks the GPT to correct them.') + ' You can also send the correction prompt on its own.' : '') }),
     m.factors.map((f) => el('div', { class: 'factor' },
       el('div', { class: 'row' }, el('span', { class: 'grow', text: f.name }), el('span', { class: 'count small', text: `${Math.round(f.weight)} pts` })),
       el('div', { class: 'bar thin' }, el('div', { class: 'fill', style: `width:${Math.round((f.weight / top) * 100)}%` })))),
@@ -443,11 +466,11 @@ function howItWorks() {
     el('ol', { class: 'steps' },
       step('Add the client.', 'All clients → Add client. Paste the link to their GPT project on the Client tab.'),
       step('Build the search.', 'Client tab → Copy intake prompt, send it in the GPT project, paste the whole reply back with Paste GPT reply.'),
-      step('Teach it the GPT\'s scoring.', 'Client tab → Copy scoring questions, send them in the same GPT project, paste the reply back. Jobs now show the score that GPT would most likely give.')),
+      step('Teach it the GPT\'s scoring.', 'Nothing to do: the first vetting prompt also asks the GPT how it scores, and its reply teaches the tool. Jobs then show the score that GPT would most likely give. (To do it before the first sweep: Client tab → Copy scoring questions.)')),
     el('h3', { text: 'Every day' }),
     el('ol', { class: 'steps' },
       step('Sweep.', 'Today tab → Sweep now. Be signed in to LinkedIn in this Chrome. It reads the last 24 hours and queues the best roles with their descriptions. It takes a few minutes.'),
-      step('Vet.', 'Jobs tab → Copy vetting prompt, send it in the GPT project, then Paste verdicts. The strongest jobs go first. Repeat until the daily target is reached.'),
+      step('Vet.', 'Jobs tab → Copy vetting prompt, send it in the GPT project, copy the GPT\'s whole reply, then Paste GPT reply. The strongest jobs go first. Repeat until the daily target is reached.'),
       step('Hand over.', 'Jobs tab → Copy approved as table, and paste into your tracker.')),
     el('p', { class: 'muted small', text: 'Everything is stored in this browser only. To give a teammate a client that is already set up, use Share setup on the Client tab; they add it with Import client.' }),
     el('div', { class: 'row end' }, btn('Got it', closeModal, 'primary')));
@@ -566,13 +589,15 @@ function renderSearches(c, pb, stats) {
 function jobCard(c, j) {
   const set = (status) => () => { j.status = status; commit(); };
   const href = safeUrl(j.url);
-  const meta = [j.company, j.location, j.postedText].filter(Boolean).join(' · ');
+  const meta = [j.company, j.location, j.postedText, j.applicants].filter(Boolean).join(' · ');
   const statusLabel = { captured: 'To vet', sent: 'Sent to GPT', approved: 'Approved', maybe: 'Maybe', rejected: 'Rejected', applied: 'Applied' }[j.status];
   return el('article', { class: 'card job ' + j.status },
     el('div', { class: 'row top' },
       el('div', { class: 'grow' },
         href ? el('a', { class: 'job-title', href, target: '_blank', rel: 'noopener', text: j.title }) : el('span', { class: 'job-title', text: j.title }),
-        el('div', { class: 'muted small', text: meta })),
+        el('div', { class: 'muted small', text: meta }),
+        j.details ? el('div', { class: 'muted small', text: j.details }) : null,
+        badDescription(j.description) && !j.vet ? el('div', { class: 'small nodesc', text: 'No description yet, so it is sent to the GPT last. The next sweep tries to read it again.' }) : null),
       el('span', { class: 'status ' + j.status, text: statusLabel })),
     j.vet
       ? el('div', { class: 'vet' },
@@ -608,9 +633,10 @@ function renderJobs(c, t) {
   return el('main', {},
     el('section', { class: 'card' },
       el('div', { class: 'row wrap' },
-        btn(`Copy vetting prompt (${Math.min(BATCH, t.pending)})`, () => copyVetBatch(c), t.pending ? 'primary' : ''),
-        btn('Paste verdicts', () => pasteDialog('Paste the GPT\'s vetting reply. Each verdict is matched to its job by id.'))),
-      el('p', { class: 'muted small', text: `Sends the ${BATCH} strongest waiting jobs per prompt so the GPT reads each description properly. ${t.pending} waiting.` })),
+        btn(`Copy vetting prompt (${nextBatch(c).length})`, () => copyVetBatch(c), t.pending ? 'primary' : ''),
+        btn('Paste GPT reply', () => pasteDialog('Paste the GPT\'s whole reply. Each verdict is matched to its job by id, and scoring rules in the reply are saved too.'))),
+      el('p', { class: 'muted small', text: `Sends up to ${BATCH} of the strongest waiting jobs per prompt so the GPT reads each description properly. ${t.pending} waiting.`
+        + ({ first: ' The next prompt also asks the GPT how it scores, so the jobs here can be ranked its way.', correct: ' The next prompt also asks the GPT to correct its scoring rules.' }[modelAsk(c)] || '') })),
     el('div', { class: 'row wrap filters' },
       Object.entries(filters).map(([k, [label, fn]]) => el('button', { class: 'pill' + (V.filter === k ? ' on' : ''), type: 'button', onclick: () => { V.filter = k; render(); } },
         `${label} ${(k === 'tovet' ? c.jobs : inDay).filter(fn).length}`)),

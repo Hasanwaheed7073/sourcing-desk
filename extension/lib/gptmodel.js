@@ -6,7 +6,7 @@
 // gptScore() runs those rules on a captured job to predict the fit score the GPT would give,
 // before the job is sent to it. Every real verdict that comes back is then used to measure
 // and correct the prediction (learn), so the numbers follow that GPT, not a general checklist.
-import { norm, has, titleHit, prescreen, SPONSOR_NO, SPONSOR_YES, yearsRequired } from './score.js';
+import { norm, has, titleTier, placeHit, phraseIn, prescreen, SPONSOR_NO, SPONSOR_YES, yearsRequired } from './score.js';
 
 const str = (v) => (v == null ? '' : String(v).trim());
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
@@ -40,6 +40,17 @@ function rows(v) {
 
 // A phrase counts when it appears as whole words; a plural ending does not matter.
 const hit = (hay, p) => has(hay, p) || has(hay, p + 's') || has(hay, p + 'es') || (p.length > 3 && p.endsWith('s') && has(hay, p.slice(0, -1)));
+
+// For "count" factors (how many of the must-haves a posting names) a phrase of several words
+// also counts when its words stand together with other endings: "cost estimating" for "cost estimation".
+function named(s, field, p) {
+  if (hit(s.text[field], p)) return true;
+  const toks = p.split(' ');
+  if (toks.length < 2) return false;
+  s.words ||= {};
+  s.words[field] ||= s.text[field].split(' ');
+  return phraseIn(s.words[field], toks);
+}
 
 // Yearly pay named in the posting as { min, max }, or null. Hourly, daily, weekly and monthly
 // rates are converted. Project budgets and bonuses are ignored.
@@ -87,38 +98,45 @@ function workMode(job, raw, hasDesc) {
   return pick(`${job.location || ''} ${job.title || ''}`) || pick(raw) || (hasDesc ? 'onsite' : null);
 }
 
+// Wording that marks a role as a contract rather than a permanent job.
+const CONTRACT = /\b(?:fixed[- ]term|ftc|\d+[- ]?(?:month|week)s?(?: rolling| initial)? contract|contract (?:role|position|opportunity|basis|length|duration|assignment)|temporary (?:role|position|contract|assignment)|temp to perm|day rate|(?:inside|outside) ir35|maternity cover|interim (?:role|position|contract|assignment|cover))\b/i;
+
 // Everything the rules can ask about a posting. `complete` says which text fields were
 // actually captured: a phrase that is not found in a missing description is unknown, not absent.
 export function signals(job, profile) {
   const p = profile || {};
   const raw = String(job.description || '');
   const hasDesc = raw.trim().length >= 200;
-  const text = { title: norm(job.title), company: norm(job.company), location: norm(job.location), description: norm(raw) };
-  text.any = `${text.title} | ${text.company} | ${text.location} | ${text.description}`;
+  // `details` are LinkedIn's own labels for the posting: seniority level, employment type, industries.
+  const text = { title: norm(job.title), company: norm(job.company), location: norm(job.location), details: norm(job.details), description: norm(raw) };
+  text.any = `${text.title} | ${text.company} | ${text.location} | ${text.details} | ${text.description}`;
 
-  const titles = p.titles || {};
-  const core = titleHit(job.title, titles.core);
-  const adjacent = !core && titleHit(job.title, titles.adjacent);
-  const stretch = !core && !adjacent && titleHit(job.title, titles.stretch);
   const remote = !!job.remote || /\bremote\b/i.test(`${job.location || ''} ${job.title || ''}`);
-  const places = (p.locations || []).map((l) => norm(String(l.name || '').split(',')[0])).filter((c) => c && c !== 'remote');
+  const named = (p.locations || []).some((l) => { const town = norm(String(l?.name || '').split(',')[0]); return town && town !== 'remote'; });
   const inLocation = remote && p.remote_ok ? true
-    : !text.location || !places.length ? null
-    : places.some((c) => has(text.location, c));
-  const applicants = (String(job.applicants || '').replace(/,/g, '').match(/\d+/) || [])[0];
+    : !text.location || !named ? null
+    : !!placeHit(job.location, p.locations, p.country);
+  // "Over 200 applicants" means more than 200; "Be among the first 25 applicants" means 25 at most.
+  const count = (String(job.applicants || '').replace(/,/g, '').match(/\d+/) || [])[0];
+  const applicants = count ? Number(count) + (/over|more than|\d\+/i.test(job.applicants) ? 1 : 0) : null;
   const companies = p.companies || {};
+  const employment = (String(job.details || '').match(/employment type:\s*([^;]+)/i) || [])[1] || '';
+  const wording = `${job.title || ''}\n${raw}`;
+  const contract = /contract|temporary/i.test(employment) || CONTRACT.test(wording) ? true
+    : /\bpermanent\b/i.test(wording) || /full[- ]time/i.test(employment) || hasDesc ? false : null;
 
   return {
     text, hasDesc,
-    complete: { title: true, company: !!text.company, location: !!text.location, description: hasDesc, any: hasDesc },
+    complete: { title: true, company: !!text.company, location: !!text.location, details: !!text.details, description: hasDesc, any: hasDesc },
     hours: job.postedHours ?? null,
     reposted: /repost/i.test(job.postedText || ''),
-    applicants: applicants ? Number(applicants) : null,
+    applicants,
+    contract,
     years: hasDesc ? yearsRequired(raw) : null,
     salary: salaryRange(`${job.title || ''}\n${job.location || ''}\n${raw}`),
     sponsorship: SPONSOR_NO.test(raw) ? 'refused' : SPONSOR_YES.test(raw) ? 'offered' : hasDesc ? 'none' : null,
     mode: workMode(job, raw, hasDesc),
-    title: core ? 'core' : adjacent ? 'adjacent' : stretch ? 'stretch' : 'none',
+    title: titleTier(job.title, p.titles).tier,
     excludedWord: (p.title_exclude || []).find((w) => has(text.title, norm(w))) || '',
     redFlag: hasDesc ? (p.red_flag_phrases || []).find((w) => has(text.description, norm(w))) || '' : null,
     inLocation,
@@ -151,6 +169,8 @@ const TESTS = {
   hybrid: (s) => (s.mode == null ? null : s.mode === 'hybrid'),
   onsite: (s) => (s.mode == null ? null : s.mode === 'onsite'),
   no_description: (s) => !s.hasDesc,
+  contract_role: (s) => s.contract,
+  permanent_role: (s) => (s.contract == null ? null : !s.contract),
   core_title: (s) => s.title === 'core',
   adjacent_title: (s) => s.title === 'adjacent',
   stretch_title: (s) => s.title === 'stretch',
@@ -179,6 +199,7 @@ const ALIAS = {
   no_sponsorship: 'sponsorship_refused', sponsorship_not_offered: 'sponsorship_refused', sponsorship_available: 'sponsorship_offered', sponsorship_unknown: 'sponsorship_not_mentioned',
   is_remote: 'remote', fully_remote: 'remote', is_hybrid: 'hybrid', on_site: 'onsite', is_onsite: 'onsite',
   description_missing: 'no_description', missing_description: 'no_description',
+  contract: 'contract_role', is_contract: 'contract_role', fixed_term: 'contract_role', temporary_role: 'contract_role', permanent: 'permanent_role', is_permanent: 'permanent_role',
   title_core: 'core_title', title_adjacent: 'adjacent_title', title_stretch: 'stretch_title', title_other: 'title_not_listed', other_title: 'title_not_listed',
   target_location: 'in_target_location', outside_target_location: 'outside_target_locations', out_of_area: 'outside_target_locations',
   company_target: 'target_company', company_avoid: 'avoid_company',
@@ -204,7 +225,8 @@ function parseTests(v) {
 
 // ---------- reading the GPT's answer ----------
 const FIELD = { title: 'title', job_title: 'title', company: 'company', company_name: 'company', employer: 'company', location: 'location',
-  description: 'description', jd: 'description', job_description: 'description', any: 'any', all: 'any', anywhere: 'any', everything: 'any' };
+  description: 'description', jd: 'description', job_description: 'description', any: 'any', all: 'any', anywhere: 'any', everything: 'any',
+  details: 'details', labels: 'details', linkedin_labels: 'details', criteria: 'details' };
 const field = (v) => FIELD[str(v).toLowerCase().replace(/\s+/g, '_')] || null;
 
 // Filler copied from the example in the prompt is not a rule, and would match real postings by accident.
@@ -349,7 +371,7 @@ export function gptScore(job, model, profile) {
   for (const f of model.factors) {
     let percent, top, label = '', evidence = '', unknown = false;
     if (f.type === 'count') {
-      const found = f.phrases.filter((p) => hit(s.text[f.field], p));
+      const found = f.phrases.filter((p) => named(s, f.field, p));
       const got = Math.min(100, ((found.length / f.phrases.length) * 100 * 100) / f.fullAt);
       unknown = !s.complete[f.field];
       percent = unknown ? Math.max(got, f.def) : got;
@@ -452,6 +474,27 @@ export function learn(c) {
   }
   c.calib = { ...fit, drift, at: Date.now() };
   return c.calib;
+}
+
+// True when enough real scores disagree with the rules that the GPT should rewrite them.
+export function drifting(c) {
+  const cal = c?.calib;
+  return !!c?.model && !!cal && cal.n >= 5 && (cal.maeRaw > 12 || (cal.drift || []).length > 0);
+}
+
+// What the next vetting prompt should also ask this client's GPT for, so that learning how the
+// GPT scores needs no step of its own:
+//   'first'    its scoring rules, while the tool has none
+//   'correct'  corrected rules, once the rules are off. The first set of rules is corrected
+//              as soon as that shows, because the GPT wrote it without seeing how the tool
+//              applies it. A corrected set is only questioned again after 5 new real scores.
+//              Asked three times at most per set of rules.
+//   null       nothing extra
+export function modelAsk(c) {
+  if (!c?.profile) return null;
+  if (!c.model) return 'first';
+  const fresh = (c.jobs || []).filter((j) => j.vet?.by === 'gpt' && Number.isFinite(j.vet.score) && (j.vettedAt || 0) > (c.modelAt || 0)).length;
+  return drifting(c) && (fresh >= 5 || !c.modelRounds) && (c.correctionAsks || 0) < 3 ? 'correct' : null;
 }
 
 // The jobs the rules predicted worst, with the breakdown, for the correction prompt.
