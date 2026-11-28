@@ -570,7 +570,12 @@ await test('the label follows the scores from which the GPT really says maybe an
   // A real pattern: "maybe from 60, apply from 80" on paper, but skip up to 76 and maybe at 78 and 82.
   const said = [[19, 'skip'], [54, 'skip'], [76, 'skip'], [56, 'skip'], [55, 'skip'], [45, 'skip'], [38, 'skip'], [63, 'skip'], [82, 'maybe'], [49, 'skip'], [78, 'maybe']];
   const cal = calibrate(said.map(([actual, verdict]) => ({ raw: actual, actual, verdict })), { apply: 80, maybe: 60 });
-  assert.deepEqual(cal.cut, { apply: 83, maybe: 77 });
+  assert.deepEqual(cal.cut, { apply: 101, maybe: 77 }, 'maybe from 77; no apply line, because it has approved nothing');
+  // A 96 it skipped (a hard rule decided, not the number) and an 80 it skipped do not move the maybe line, and
+  // once it has approved two roles the apply line is read off those.
+  const more = [...said, [96, 'skip'], [80, 'skip'], [91, 'maybe']];
+  assert.deepEqual(calibrate(more.map(([actual, verdict]) => ({ raw: actual, actual, verdict })), { apply: 80, maybe: 60 }).cut, { apply: 101, maybe: 77 });
+  assert.deepEqual(calibrate([...more, [88, 'apply'], [93, 'apply']].map(([actual, verdict]) => ({ raw: actual, actual, verdict })), { apply: 80, maybe: 60 }).cut, { apply: 85, maybe: 77 });
   assert.equal(cal.agree, 100);
   assert.equal(calibrate(said.slice(0, 6).map(([actual, verdict]) => ({ raw: actual, actual, verdict })), { apply: 80, maybe: 60 }).cut, null, 'too few verdicts to tell');
   const c = newClient('Rules');
@@ -578,6 +583,8 @@ await test('the label follows the scores from which the GPT really says maybe an
   c.model = realShape();
   const job = { title: 'Project Engineer', company: 'Co', location: 'London', postedHours: 3, postedText: '3 hours ago', description: siteJd };
   assert.deepEqual([screenJob(job, c).score, screenJob(job, c).gpt.verdict], [96, 'apply']);
+  c.calib = { ...cal, a: 1, b: 0, mae: 6 };
+  assert.equal(screenJob(job, c).gpt.verdict, 'maybe', 'a GPT that has approved nothing is never shown as likely to approve');
   c.calib = { ...cal, a: 1, b: -26, mae: 6 };
   const seen = screenJob(job, c);
   assert.deepEqual([seen.score, seen.gpt.verdict, seen.verdict], [70, 'skip', 'borderline'], 'labelled as this GPT would call it; within reach of its real maybe line, so still worth a slot');
@@ -706,12 +713,29 @@ await test('first rules that only fit the roles they were written from are rewri
   applyParts(c, { vet: next.map((j) => row(j.jid, 'skip', j.screen.score - 20)) });
   // Counted since the rewritten rules: the five. Counted over the last roles sent under any rules: those five
   // and the one whose verdict came with the rewrite, which the earlier rules had forecast exactly.
-  assert.deepEqual(c.calib.forecast, { n: 5, mae: 20, bias: 20, recent: { n: 6, mae: 16.7, bias: 16.7 } });
+  assert.deepEqual(c.calib.forecast, { n: 5, mae: 20, bias: 20, big: 5, recent: { n: 6, mae: 16.7, bias: 16.7, big: 5 } });
   assert.ok(drifting(c));
   assert.equal(modelAsk(c), 'correct');
   assert.match(vetPrompt(c, [c.jobs[20]]), /For the last 5 roles you scored, the score the tool expected was off by 20 points on average\./);
   report = snapshot({ clients: [c] })[0].scoring_accuracy;
   assert.deepEqual(report.scores_shown_before_sending, { roles: 6, average_error_points: 16.7, shown_too_high_by: 16.7, of_them_since_these_rules: 5 });
+
+  // A real second batch: 4, 12, 12, 22, 17 and 3 points off, some too high and some too low. That is under
+  // 12 on average, but two clear misses are enough to show the GPT and ask for corrected rules.
+  const d = newClient('Rules');
+  d.profile = civil;
+  d.model = realShape();
+  d.modelAt = Date.now() - 60000;
+  d.modelRounds = 1;
+  [[69, 73], [79, 91], [68, 56], [74, 96], [80, 63], [77, 80]].forEach(([predicted, score], i) => d.jobs.push({ id: 'f' + i, jid: 'F' + i, title: 'Site Engineer', company: 'Co' + i, location: 'London',
+    description: siteJd + ' ' + siteJd, url: 'https://x.com/f' + i, capturedAt: Date.now(), vettedAt: Date.now(), status: 'rejected', vet: { by: 'gpt', score, predicted, verdict: 'skip', reason: 'r' } }));
+  learn(d);
+  assert.deepEqual([d.calib.forecast.n, d.calib.forecast.mae, d.calib.forecast.bias, d.calib.forecast.big], [6, 11.7, -2, 2]);
+  assert.equal(modelAsk(d), 'correct');
+  d.jobs[3].vet.score = 80; // without the second clear miss, 9 points on average is left alone
+  d.jobs[4].vet.score = 70;
+  learn(d);
+  assert.deepEqual([d.calib.forecast.big, d.calib.forecast.mae <= 10, modelAsk(d)], [0, true, d.calib.maeRaw > 12 ? 'correct' : null]);
 });
 
 // ---------- the sweep, with Chrome and LinkedIn faked ----------

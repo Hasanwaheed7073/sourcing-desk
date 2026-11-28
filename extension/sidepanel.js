@@ -425,7 +425,7 @@ function scoringCard(c) {
       el('span', { class: 'muted small', text: `apply from ${m.thresholds.apply} · maybe from ${m.thresholds.maybe}` })),
     overfit(c) ? el('p', { class: 'muted small', text: `${c.modelUse.rare.length} of these rules have matched one posting or none out of the ${c.modelUse.postings} read so far: they describe the few roles the GPT had in front of it.`
       + (modelAsk(c) === 'correct' ? ' The next vetting prompt asks the GPT to rewrite them in general terms.' : '') }) : null,
-    c.calib?.cut ? el('p', { class: 'muted small', text: `In its real verdicts so far this GPT has said maybe only from about ${c.calib.cut.maybe} and apply from about ${c.calib.cut.apply}. The "likely" label on each job follows that.` }) : null,
+    c.calib?.cut ? el('p', { class: 'muted small', text: `In its real verdicts so far this GPT has said maybe only from about ${c.calib.cut.maybe} and ${c.calib.cut.apply > 100 ? 'has not approved a single role' : 'apply from about ' + c.calib.cut.apply}. The "likely" label on each job follows that.` }) : null,
     el('p', { class: acc.drifting ? 'warn' : 'muted small', text: acc.text + (acc.drifting ? ' The rules have drifted from how the GPT really scores. ' + (modelAsk(c) === 'correct' ? 'The next vetting prompt asks the GPT to correct them.' : 'After a few more real scores the vetting prompt asks the GPT to correct them.') + ' You can also send the correction prompt on its own.' : '') }),
     m.factors.map((f) => el('div', { class: 'factor' },
       el('div', { class: 'row' }, el('span', { class: 'grow', text: f.name }), el('span', { class: 'count small', text: `${Math.round(f.weight)} pts` })),

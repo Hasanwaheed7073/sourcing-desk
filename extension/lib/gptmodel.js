@@ -486,9 +486,11 @@ export function calibrate(samples, thresholds) {
   };
   if (thresholds) {
     let apply = best((v) => v === 'apply') ?? thresholds.apply;
-    // Scores at or above the apply line that it still did not approve push the line up.
-    const held = samples.filter((s) => s.verdict !== 'apply' && s.actual >= apply).map((s) => s.actual);
-    if (held.length && !samples.some((s) => s.verdict === 'apply')) apply = Math.min(100, Math.max(...held) + 1);
+    // The apply line can only be read off roles the GPT approved. One that has scored ten roles
+    // or more and approved none has no known apply line (101: "likely apply" is never shown).
+    // A high score it skipped does not move the line: a real GPT gave 96 and skip, because a
+    // hard rule the number does not carry (the vacancy was three days old) decided the verdict.
+    if (samples.length >= 10 && !samples.some((s) => s.verdict === 'apply')) apply = 101;
     const maybe = Math.min(best(yes) ?? thresholds.maybe, apply - 1);
     if (apply !== thresholds.apply || maybe !== thresholds.maybe) out.cut = { apply, maybe };
     out.agree = Math.round(100 * mean(samples.map((s) => ((!s.blocked && fix(s) >= apply) === (s.verdict === 'apply') ? 1 : 0))));
@@ -546,7 +548,8 @@ export function learn(c) {
 // How far off the score shown before sending turned out to be, for roles the GPT has scored
 // since the current rules were written. The rules were written without these answers, so this
 // says how well they predict new roles; the fit on the roles they were written from does not.
-//   n, mae, bias   for roles scored since the current rules were written (bias above zero: shown too high)
+//   n, mae, bias, big   for roles scored since the current rules were written (bias above zero:
+//                       shown too high; big: how many were 15 points or more off)
 //   recent         the same for the last 12 forecasts under any set of rules. A GPT often sends
 //                  rewritten rules in the very reply that carries the verdicts, and the record of
 //                  how the previous rules did must not vanish with them.
@@ -554,13 +557,14 @@ export function forecast(c) {
   const all = (c.jobs || []).filter((j) => j.vet?.by === 'gpt' && Number.isFinite(j.vet.score) && Number.isFinite(j.vet.predicted) && !vettedBlind(j))
     .sort((a, b) => (a.vettedAt || 0) - (b.vettedAt || 0));
   const stat = (rows) => ({ n: rows.length, mae: rows.length ? r1(mean(rows.map((j) => Math.abs(j.vet.score - j.vet.predicted)))) : null,
-    bias: rows.length ? r1(mean(rows.map((j) => j.vet.predicted - j.vet.score))) : null });
+    bias: rows.length ? r1(mean(rows.map((j) => j.vet.predicted - j.vet.score))) : null,
+    big: rows.filter((j) => Math.abs(j.vet.score - j.vet.predicted) >= 15).length });
   return { ...stat(all.filter((j) => (j.vettedAt || 0) > (c.modelAt || 0))), recent: stat(all.slice(-12)) };
 }
 
 // Bumped whenever the way rules are run or measured changes, so stored predictions and
 // accuracy figures made by an older version are worked out again after an update.
-export const ENGINE_REV = 5;
+export const ENGINE_REV = 6;
 export function refresh(c) {
   if (!c?.model || c.engineRev === ENGINE_REV) return false;
   learn(c);
@@ -592,12 +596,20 @@ export function ruleUse(c, limit = 80) {
   return { postings: jobs.length, factors, rare: rare.slice(0, 30) };
 }
 
+// True when the scores shown before sending have been far enough off, over at least five roles
+// since the current rules were written, for the GPT to be asked to correct them: more than 12
+// points on average, or more than 10 with two clear misses it can be shown.
+export function forecastsOff(c) {
+  const fc = c?.calib?.forecast;
+  return !!fc && fc.n >= 5 && (fc.mae > 12 || (fc.mae > 10 && fc.big >= 2));
+}
+
 // True when enough real scores disagree with the rules that the GPT should rewrite them.
 export function drifting(c) {
   const cal = c?.calib;
   if (!c?.model || !cal) return false;
   // Forecasts count first: scores shown before the GPT answered that turned out far off.
-  if (cal.forecast?.n >= 5 && cal.forecast.mae > 12) return true;
+  if (forecastsOff(c)) return true;
   return cal.n >= 5 && (cal.maeRaw > 12 || (cal.drift || []).length > 0);
 }
 

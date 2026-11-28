@@ -3,7 +3,7 @@ import { VETTING_METHOD } from './vetting.js';
 // Replies come back as JSON so the extension can import them without retyping.
 import { PROFILE_SHAPE } from './profile.js';
 import { GROUPS } from './playbook.js';
-import { exportModel, mismatches, modelAsk, drifting, overfit } from './gptmodel.js';
+import { exportModel, mismatches, modelAsk, drifting, overfit, forecastsOff } from './gptmodel.js';
 
 const clip = (s, n) => (String(s || '').length > n ? String(s).slice(0, n) + ' […]' : String(s || ''));
 
@@ -151,7 +151,7 @@ ${profileDigest(client.profile)}`;
 // Why the rules need rewriting, in the words sent to the GPT.
 function whyCorrect(client) {
   const cal = client.calib || {};
-  const off = cal.forecast?.n >= 5 && cal.forecast.mae > 12
+  const off = forecastsOff(client)
     ? `For the last ${cal.forecast.n} roles you scored, the score the tool expected was off by ${cal.forecast.mae} points on average.`
     : `Across the ${cal.n || 0} roles you have really scored, those predictions are off by ${cal.maeRaw ?? '?'} points on average.`;
   const narrow = overfit(client) ? `${client.modelUse.rare.length} of your rules have matched one posting or none out of the ${client.modelUse.postings} the tool has read: they describe the roles you had in front of you, so the tool learns little about new roles from them.` : '';

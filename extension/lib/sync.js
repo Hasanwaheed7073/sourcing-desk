@@ -26,7 +26,7 @@ function accuracyReport(c) {
     scores_shown_before_sending: cal.forecast?.recent?.n ? { roles: cal.forecast.recent.n, average_error_points: cal.forecast.recent.mae,
       shown_too_high_by: cal.forecast.recent.bias, of_them_since_these_rules: cal.forecast.n } : 'none yet',
     rules_rewritten_times: c.modelRounds || 0, next_vetting_prompt_also_asks_for: { first: 'scoring rules', correct: 'corrected scoring rules' }[modelAsk(c)] || 'nothing',
-    gpt_says_maybe_from: cut.maybe, gpt_says_apply_from: cut.apply, blocked_roles_capped_at: cal.blockCap ?? null,
+    gpt_says_maybe_from: cut.maybe, gpt_says_apply_from: cut.apply > 100 ? 'it has not approved any role yet' : cut.apply, blocked_roles_capped_at: cal.blockCap ?? null,
     rules_on_postings_read: use ? { postings: use.postings, rules_matching_one_or_none: use.rare.length,
       factors_mostly_on_default: use.factors.filter((f) => f.onDefault >= use.postings * 0.5).map((f) => `${f.name}: ${f.onDefault}`) } : null,
     roles: mismatches(c, 40).map((m) => ({ id: m.jid, gpt: m.actual, gpt_verdict: m.verdict, rules: m.rules, predicted: m.predicted,
