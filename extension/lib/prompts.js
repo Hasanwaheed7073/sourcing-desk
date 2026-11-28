@@ -3,7 +3,7 @@ import { VETTING_METHOD } from './vetting.js';
 // Replies come back as JSON so the extension can import them without retyping.
 import { PROFILE_SHAPE } from './profile.js';
 import { GROUPS } from './playbook.js';
-import { exportModel, mismatches, modelAsk } from './gptmodel.js';
+import { exportModel, mismatches, modelAsk, drifting, overfit } from './gptmodel.js';
 
 const clip = (s, n) => (String(s || '').length > n ? String(s).slice(0, n) + ' […]' : String(s || ''));
 
@@ -148,12 +148,21 @@ ${blocks || '(no scored roles with a description yet)'}
 THE CLIENT'S SEARCH PROFILE IN THE TOOL
 ${profileDigest(client.profile)}`;
 }
+// Why the rules need rewriting, in the words sent to the GPT.
+function whyCorrect(client) {
+  const cal = client.calib || {};
+  const off = cal.forecast?.n >= 5 && cal.forecast.mae > 12
+    ? `For the last ${cal.forecast.n} roles you scored, the score the tool expected was off by ${cal.forecast.mae} points on average.`
+    : `Across the ${cal.n || 0} roles you have really scored, those predictions are off by ${cal.maeRaw ?? '?'} points on average.`;
+  const narrow = overfit(client) ? `${client.modelUse.rare.length} of your rules have matched one posting or none out of the ${client.modelUse.postings} the tool has read: they describe the roles you had in front of you, so the tool learns little about new roles from them.` : '';
+  return [drifting(client) || !narrow ? off : '', narrow].filter(Boolean).join(' ');
+}
 const HOW_TO_CORRECT = 'For every role, work out which rule is wrong or missing: a weight that is too high or too low, a level that should have matched but its phrases do not appear in real postings, a blocker or cap you apply but never wrote down.';
 
 // Sent when the rules have drifted from the scores the GPT really gives.
 export function correctionPrompt(client) {
   const cal = client.calib || {};
-  return `Earlier in this project you wrote down how you score roles for my client${client.name ? ' ' + client.name : ''}, as rules my sourcing tool runs to predict your fit score. The predictions are now off by ${cal.maeRaw ?? '?'} points on average across ${cal.n || 0} roles you really scored. I need the rules corrected so they explain your real scores.
+  return `Earlier in this project you wrote down how you score roles for my client${client.name ? ' ' + client.name : ''}, as rules my sourcing tool runs to predict your fit score. ${whyCorrect(client)} I need the rules corrected so they explain your real scores and work on roles you have not seen.
 
 Below are your current rules, then the roles where they were furthest from the score you actually gave, with what the rules counted for each one.
 
@@ -248,7 +257,7 @@ ${row('    ')}
     const cal = client.calib || {};
     second = `
 SECOND PART OF YOUR REPLY: CORRECT YOUR SCORING RULES
-Earlier in this project you wrote down how you score roles for this client, as rules my sourcing tool runs to predict your fit score before it sends you a role. Across the ${cal.n || 0} roles you have really scored, those predictions are off by ${cal.maeRaw ?? '?'} points on average. So in the same reply, after the verdicts, send the corrected rules.
+Earlier in this project you wrote down how you score roles for this client, as rules my sourcing tool runs to predict your fit score before it sends you a role. ${whyCorrect(client)} So in the same reply, after the verdicts, send the corrected rules.
 
 Below are your current rules, then the roles where they were furthest from the score you actually gave, with what the rules counted for each one. ${HOW_TO_CORRECT} Put the FULL corrected scoring model under "scoring_model", not a list of changes.
 

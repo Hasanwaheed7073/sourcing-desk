@@ -7,7 +7,7 @@ import { extractJob } from './lib/extract.js';
 import { emptySync, newToken, museSetupMessage, baseUrl } from './lib/sync.js';
 import { applyParts, runSync } from './lib/apply.js';
 import { startSweep, sweepRunning, sweepStep, badDescription } from './lib/sweep.js';
-import { screenJob, rescore, exportModel, modelAsk, drifting, refresh } from './lib/gptmodel.js';
+import { screenJob, rescore, exportModel, modelAsk, drifting, overfit, refresh } from './lib/gptmodel.js';
 
 const inExtension = typeof chrome !== 'undefined' && !!chrome.tabs;
 const BATCH = 6;
@@ -384,7 +384,10 @@ function accuracy(c) {
   if (!cal?.n) return { text: 'Not checked against real GPT scores yet. That happens by itself each time you paste verdicts from this client\'s GPT.', drifting: false };
   if (cal.n < 3) return { text: `Checked against ${cal.n} real GPT score${cal.n === 1 ? '' : 's'} so far. It starts correcting itself at 3.`, drifting: false };
   const before = cal.maeRaw > cal.mae + 1 ? ` (${cal.maeRaw} before it corrected itself)` : '';
-  return { text: `Checked against ${cal.n} real GPT scores: predictions are off by ${cal.mae} points on average${before}${cal.agree != null ? `, and the apply-or-not call matches ${cal.agree}% of the time` : ''}.`,
+  // The harder test: the score shown before a job was sent, against what the GPT then gave.
+  const shown = cal.forecast?.n ? ` Since these rules were written, the score shown before sending was off by ${cal.forecast.mae} points on average over ${cal.forecast.n} role${cal.forecast.n === 1 ? '' : 's'}.`
+    : ' These are the roles the rules were written from; the next verdicts show how well they predict new roles.';
+  return { text: `Checked against ${cal.n} real GPT scores: predictions are off by ${cal.mae} points on average${before}${cal.agree != null ? `, and the apply-or-not call matches ${cal.agree}% of the time` : ''}.` + shown,
     drifting: drifting(c) };
 }
 
@@ -417,6 +420,8 @@ function scoringCard(c) {
   return el('section', { class: 'card' },
     el('div', { class: 'row' }, el('h3', { class: 'grow', text: 'How this client\'s GPT scores' }),
       el('span', { class: 'muted small', text: `apply from ${m.thresholds.apply} · maybe from ${m.thresholds.maybe}` })),
+    overfit(c) ? el('p', { class: 'muted small', text: `${c.modelUse.rare.length} of these rules have matched one posting or none out of the ${c.modelUse.postings} read so far: they describe the few roles the GPT had in front of it.`
+      + (modelAsk(c) === 'correct' ? ' The next vetting prompt asks the GPT to rewrite them in general terms.' : '') }) : null,
     c.calib?.cut ? el('p', { class: 'muted small', text: `In its real verdicts so far this GPT has said maybe only from about ${c.calib.cut.maybe} and apply from about ${c.calib.cut.apply}. The "likely" label on each job follows that.` }) : null,
     el('p', { class: acc.drifting ? 'warn' : 'muted small', text: acc.text + (acc.drifting ? ' The rules have drifted from how the GPT really scores. ' + (modelAsk(c) === 'correct' ? 'The next vetting prompt asks the GPT to correct them.' : 'After a few more real scores the vetting prompt asks the GPT to correct them.') + ' You can also send the correction prompt on its own.' : '') }),
     m.factors.map((f) => el('div', { class: 'factor' },

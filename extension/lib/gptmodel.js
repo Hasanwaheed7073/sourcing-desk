@@ -464,6 +464,9 @@ export function calibrate(samples, thresholds) {
   const fix = (s) => { const v = clamp(out.a * s.raw + out.b, 0, 100); return s.blocked && out.blockCap != null ? Math.min(v, out.blockCap) : v; };
   out.maeRaw = r1(mean(samples.map((s) => Math.abs(s.actual - s.raw))));
   out.mae = r1(mean(samples.map((s) => Math.abs(s.actual - fix(s)))));
+  // The straight-line correction is fitted to squared error and pulled towards "none", so on a
+  // small set it can leave the roles further off than the rules alone. Then it is not used.
+  if (out.mae > out.maeRaw) { out.a = 1; out.b = 0; out.mae = r1(mean(samples.map((s) => Math.abs(s.actual - fix(s))))); }
 
   // The scores from which this GPT really says maybe and apply, read off its own verdicts. They
   // can sit well above the thresholds it states: one GPT said "maybe from 60" and then gave
@@ -534,15 +537,23 @@ export function learn(c) {
     const bias = r1(mean(diffs));
     if (Math.abs(bias) >= Math.max(3, f.weight * 0.2)) drift.push({ name: f.name, weight: f.weight, bias, n: diffs.length });
   }
-  c.calib = { ...fit, drift, at: Date.now() };
+  c.calib = { ...fit, drift, forecast: forecast(c), at: Date.now() };
   c.modelUse = ruleUse(c);
   c.engineRev = ENGINE_REV;
   return c.calib;
 }
 
+// How far off the score shown before sending turned out to be, for roles the GPT has scored
+// since the current rules were written. The rules were written without these answers, so this
+// says how well they predict new roles; the fit on the roles they were written from does not.
+export function forecast(c) {
+  const rows = (c.jobs || []).filter((j) => j.vet?.by === 'gpt' && Number.isFinite(j.vet.score) && Number.isFinite(j.vet.predicted) && !vettedBlind(j) && (j.vettedAt || 0) > (c.modelAt || 0));
+  return { n: rows.length, mae: rows.length ? r1(mean(rows.map((j) => Math.abs(j.vet.score - j.vet.predicted)))) : null };
+}
+
 // Bumped whenever the way rules are run or measured changes, so stored predictions and
 // accuracy figures made by an older version are worked out again after an update.
-export const ENGINE_REV = 2;
+export const ENGINE_REV = 3;
 export function refresh(c) {
   if (!c?.model || c.engineRev === ENGINE_REV) return false;
   learn(c);
@@ -577,7 +588,18 @@ export function ruleUse(c, limit = 80) {
 // True when enough real scores disagree with the rules that the GPT should rewrite them.
 export function drifting(c) {
   const cal = c?.calib;
-  return !!c?.model && !!cal && cal.n >= 5 && (cal.maeRaw > 12 || (cal.drift || []).length > 0);
+  if (!c?.model || !cal) return false;
+  // Forecasts count first: scores shown before the GPT answered that turned out far off.
+  if (cal.forecast?.n >= 5 && cal.forecast.mae > 12) return true;
+  return cal.n >= 5 && (cal.maeRaw > 12 || (cal.drift || []).length > 0);
+}
+
+// True when many of the rules have matched one posting or none of those the tool has read: they
+// describe the handful of roles the GPT had in front of it, which is what a first answer looks
+// like (18 of one real GPT's first rules did), and they say little about a new role.
+export function overfit(c) {
+  const use = c?.modelUse;
+  return !!c?.model && !!use && use.postings >= 30 && use.rare.length >= 6;
 }
 
 // What the next vetting prompt should also ask this client's GPT for, so that learning how the
@@ -592,7 +614,9 @@ export function modelAsk(c) {
   if (!c?.profile) return null;
   if (!c.model) return 'first';
   const fresh = (c.jobs || []).filter((j) => j.vet?.by === 'gpt' && Number.isFinite(j.vet.score) && (j.vettedAt || 0) > (c.modelAt || 0)).length;
-  return drifting(c) && (fresh >= 5 || !c.modelRounds) && (c.correctionAsks || 0) < 3 ? 'correct' : null;
+  // The first set of rules is also rewritten once when it mostly describes the roles it was written from.
+  const due = (drifting(c) && (fresh >= 5 || !c.modelRounds)) || (overfit(c) && !c.modelRounds);
+  return due && (c.correctionAsks || 0) < 3 ? 'correct' : null;
 }
 
 // The jobs the rules predicted worst, with the breakdown, for the correction prompt.
@@ -628,8 +652,9 @@ export function screenJob(job, client) {
   // there are enough verdicts to tell. Whether a job is worth a vetting slot follows the
   // thresholds the GPT stated, which are the more generous of the two.
   const cut = cal.cut || th;
-  // How far off a prediction can reasonably be: jobs within this margin still go to the GPT.
-  const margin = clamp(cal.mae ?? 8, 5, 15);
+  // How far off a prediction can reasonably be: jobs within this margin still go to the GPT. The fit on
+  // the roles the rules were written from flatters them, so it never counts for less than 8 points.
+  const margin = clamp(Math.max(cal.mae ?? 8, cal.forecast?.n >= 3 ? cal.forecast.mae : 8), 5, 15);
   const gptVerdict = blocked ? 'skip' : score >= cut.apply ? 'apply' : score >= cut.maybe ? 'maybe' : 'skip';
   const verdict = blocked || upper + margin < th.maybe ? 'skip' : score + margin >= th.apply ? 'vet' : 'borderline';
   // What the GPT would give the job if it were sent now, without its description.

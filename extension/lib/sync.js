@@ -3,7 +3,7 @@
 // changes the brain queued. The extension stays the only writer of client data.
 import { buildPlaybook, searchStats, GROUPS } from './playbook.js';
 import { sweepSummary } from './sweep.js';
-import { exportModel, mismatches } from './gptmodel.js';
+import { exportModel, mismatches, modelAsk } from './gptmodel.js';
 
 const dayOf = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
@@ -21,6 +21,10 @@ function accuracyReport(c) {
   return {
     real_gpt_scores_checked: cal.n, average_error_points: cal.mae, same_apply_call_percent: cal.agree,
     average_error_before_correction: cal.maeRaw, correction: `predicted = ${cal.a} x rules ${cal.b < 0 ? '-' : '+'} ${Math.abs(cal.b)}`,
+    // The fit above is measured on the roles the rules were written from. This is the harder test:
+    // the score shown before sending, against what the GPT then gave, since these rules were written.
+    scores_shown_before_sending: cal.forecast?.n ? { roles: cal.forecast.n, average_error_points: cal.forecast.mae } : 'none yet',
+    rules_rewritten_times: c.modelRounds || 0, next_vetting_prompt_also_asks_for: { first: 'scoring rules', correct: 'corrected scoring rules' }[modelAsk(c)] || 'nothing',
     gpt_says_maybe_from: cut.maybe, gpt_says_apply_from: cut.apply, blocked_roles_capped_at: cal.blockCap ?? null,
     rules_on_postings_read: use ? { postings: use.postings, rules_matching_one_or_none: use.rare.length,
       factors_mostly_on_default: use.factors.filter((f) => f.onDefault >= use.postings * 0.5).map((f) => `${f.name}: ${f.onDefault}`) } : null,

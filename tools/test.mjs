@@ -5,7 +5,7 @@ import { prescreen, parsePosted, canonicalUrl, findDuplicate, yearsRequired, tit
 import { buildPlaybook, searchStats } from '../extension/lib/playbook.js';
 import { intakePrompt, vetPrompt, refinePrompt, brainBrief, scoringPrompt, correctionPrompt } from '../extension/lib/prompts.js';
 import { newClient } from '../extension/lib/store.js';
-import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals, modelAsk, drifting, learn, refresh, ruleUse, ENGINE_REV } from '../extension/lib/gptmodel.js';
+import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals, modelAsk, drifting, overfit, learn, refresh, ruleUse, ENGINE_REV } from '../extension/lib/gptmodel.js';
 import { applyParts } from '../extension/lib/apply.js';
 import { snapshot } from '../extension/lib/sync.js';
 import { startSweep, sweepStep, sweepSummary, pace } from '../extension/lib/sweep.js';
@@ -648,6 +648,59 @@ await test('figures made by an older version are worked out again after an updat
   assert.deepEqual([c.engineRev, j.screen.score, j.screen.verdict], [ENGINE_REV, 72, 'vet']);
   assert.equal(refresh(c), false, 'only once');
   assert.equal(refresh(newClient('No rules')), false);
+});
+
+await test('a correction that does not bring the scored roles closer is not applied', () => {
+  // Nine roles the rules get right and two they get badly wrong: a straight line through all of
+  // them moves the nine away from their scores and barely helps the two.
+  const pairs = [[38, 63], [38, 56], [89, 78], [80, 82], [55, 54], [75, 76], [19, 19], [55, 55], [45, 45], [38, 38], [49, 49]];
+  const cal = calibrate(pairs.map(([raw, actual]) => ({ raw, actual, verdict: 'skip' })), { apply: 80, maybe: 60 });
+  assert.deepEqual([cal.a, cal.b, cal.mae, cal.maeRaw], [1, 0, 5.3, 5.3]);
+  // A steady offset is still corrected.
+  assert.ok(calibrate(pairs.map(([raw]) => ({ raw, actual: raw - 10, verdict: 'skip' })), { apply: 80, maybe: 60 }).b < -5);
+});
+
+await test('first rules that only fit the roles they were written from are rewritten once', () => {
+  const c = newClient('Rules');
+  c.profile = civil;
+  // The shape of a real first answer: sound general rules, plus one cap quoted from each role it had just scored.
+  const shape = exportModel(realShape()).scoring_model;
+  ['proven site experience on piling works', 'temporary works coordinator responsibilities', 'build and lead high performing project teams', 'previous marine experience is beneficial']
+    .forEach((p, i) => shape.caps.push({ label: 'one role ' + (i + 1), max_score: 40 + i, match: [p], looks_at: 'description' }));
+  const plain = siteJd.replace('residential schemes', 'new schemes');
+  const add = (i, status) => { const j = { id: 'q' + i, jid: 'Q' + i, title: i % 7 === 0 ? 'Project Engineer' : 'Site Engineer', company: 'Co' + i, location: 'London', postedHours: 3, postedText: '3 hours ago',
+    description: i % 5 === 0 ? plain + ' A residential development.' : plain, url: 'https://x.com/q' + i, capturedAt: Date.now(), status }; j.screen = screenJob(j, c); c.jobs.push(j); return j; };
+  for (let i = 0; i < 32; i++) add(i, i < 6 ? 'sent' : 'captured');
+  // The GPT's scores for the six are exactly what its rules give: on those roles the rules look perfect.
+  const rules = normalizeModel({ scoring_model: shape });
+  const first = c.jobs.slice(0, 6).map((j) => row(j.jid, 'skip', gptScore(j, rules, civil).raw));
+  applyParts(c, { vet: first, model: { scoring_model: shape } });
+  assert.deepEqual([c.calib.n, c.calib.maeRaw, drifting(c), c.modelRounds], [6, 0, false, 0]);
+  assert.ok(overfit(c), JSON.stringify(c.modelUse.rare.map((r) => r.label)));
+  assert.equal(modelAsk(c), 'correct', 'not because the scores are off, but because the rules say little about new roles');
+  const ask = vetPrompt(c, [c.jobs[10]]);
+  assert.match(ask, /\d+ of your rules have matched one posting or none out of the 32 the tool has read/);
+  assert.doesNotMatch(ask, /those predictions are off by/);
+  assert.match(ask, /"one role 1" \(cap\) matched none of them/);
+  let report = snapshot({ clients: [c] })[0].scoring_accuracy;
+  assert.deepEqual([report.next_vetting_prompt_also_asks_for, report.scores_shown_before_sending, report.rules_rewritten_times], ['corrected scoring rules', 'none yet', 0]);
+
+  // The GPT rewrites them in general terms. A rewritten set is not questioned again without new evidence.
+  c.modelAt -= 60000;
+  applyParts(c, { vet: [row('Q10', 'skip', c.jobs[10].screen.score)], model: exportModel(realShape()) });
+  assert.deepEqual([c.modelRounds, modelAsk(c)], [1, null]);
+
+  // New evidence, a minute later: five roles whose score, shown before sending, turned out 20 points too high.
+  c.modelAt -= 60000;
+  c.jobs[10].vettedAt = c.modelAt; // the verdict that came in the same reply as the rewritten rules
+  const next = c.jobs.slice(11, 16);
+  applyParts(c, { vet: next.map((j) => row(j.jid, 'skip', j.screen.score - 20)) });
+  assert.deepEqual(c.calib.forecast, { n: 5, mae: 20 });
+  assert.ok(drifting(c));
+  assert.equal(modelAsk(c), 'correct');
+  assert.match(vetPrompt(c, [c.jobs[20]]), /For the last 5 roles you scored, the score the tool expected was off by 20 points on average\./);
+  report = snapshot({ clients: [c] })[0].scoring_accuracy;
+  assert.deepEqual(report.scores_shown_before_sending, { roles: 5, average_error_points: 20 });
 });
 
 // ---------- the sweep, with Chrome and LinkedIn faked ----------
