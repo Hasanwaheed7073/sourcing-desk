@@ -8,7 +8,7 @@ import { newClient } from '../extension/lib/store.js';
 import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals, modelAsk, drifting, overfit, learn, refresh, ruleUse, ENGINE_REV } from '../extension/lib/gptmodel.js';
 import { applyParts } from '../extension/lib/apply.js';
 import { snapshot } from '../extension/lib/sync.js';
-import { startSweep, sweepStep, sweepSummary, pace } from '../extension/lib/sweep.js';
+import { startSweep, sweepStep, sweepSummary, pace, noteListingIds, listingAgeDays, applyListingAge } from '../extension/lib/sweep.js';
 
 let n = 0;
 const test = async (name, fn) => { await fn(); n++; console.log('ok  ' + name); };
@@ -689,18 +689,23 @@ await test('first rules that only fit the roles they were written from are rewri
   c.modelAt -= 60000;
   applyParts(c, { vet: [row('Q10', 'skip', c.jobs[10].screen.score)], model: exportModel(realShape()) });
   assert.deepEqual([c.modelRounds, modelAsk(c)], [1, null]);
+  // The verdict that came with the rewrite is still on record as a forecast made by the earlier rules.
+  assert.deepEqual([c.calib.forecast.n, c.calib.forecast.recent.n], [0, 1]);
+  assert.equal(snapshot({ clients: [c] })[0].scoring_accuracy.scores_shown_before_sending.of_them_since_these_rules, 0);
 
   // New evidence, a minute later: five roles whose score, shown before sending, turned out 20 points too high.
   c.modelAt -= 60000;
   c.jobs[10].vettedAt = c.modelAt; // the verdict that came in the same reply as the rewritten rules
   const next = c.jobs.slice(11, 16);
   applyParts(c, { vet: next.map((j) => row(j.jid, 'skip', j.screen.score - 20)) });
-  assert.deepEqual(c.calib.forecast, { n: 5, mae: 20 });
+  // Counted since the rewritten rules: the five. Counted over the last roles sent under any rules: those five
+  // and the one whose verdict came with the rewrite, which the earlier rules had forecast exactly.
+  assert.deepEqual(c.calib.forecast, { n: 5, mae: 20, bias: 20, recent: { n: 6, mae: 16.7, bias: 16.7 } });
   assert.ok(drifting(c));
   assert.equal(modelAsk(c), 'correct');
   assert.match(vetPrompt(c, [c.jobs[20]]), /For the last 5 roles you scored, the score the tool expected was off by 20 points on average\./);
   report = snapshot({ clients: [c] })[0].scoring_accuracy;
-  assert.deepEqual(report.scores_shown_before_sending, { roles: 5, average_error_points: 20 });
+  assert.deepEqual(report.scores_shown_before_sending, { roles: 6, average_error_points: 16.7, shown_too_high_by: 16.7, of_them_since_these_rules: 5 });
 });
 
 // ---------- the sweep, with Chrome and LinkedIn faked ----------
@@ -827,6 +832,66 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   await sweepStep(sweeper, 1000);
   assert.equal(sweeper.sweep.status, 'done');
   assert.match(sweeper.sweep.note, /20 minutes/);
+});
+
+// ---------- how old a listing really is ----------
+await test('the age of a LinkedIn listing is read from its number, not from its label', async () => {
+  const c = newClient('Fresh');
+  c.profile = normalizeProfile({ country: 'United Kingdom', remote_ok: false, titles: { core: ['Site Engineer'] }, locations: ['London, United Kingdom'] });
+  // Numbers from a real evening: the newest listing seen, then listings that an employer-site check
+  // had dated two days, four days and about two weeks back while LinkedIn showed all of them as hours old.
+  const NEWEST = 4495857294, TWO_DAYS = 4487192180, FOUR_DAYS = 4480357921, WEEKS = 4461857294;
+  assert.equal(listingAgeDays(c, TWO_DAYS), null, 'nothing to compare with yet');
+  noteListingIds(c, [NEWEST, 4495344457]);
+  assert.deepEqual([4495344457, TWO_DAYS, FOUR_DAYS, WEEKS].map((id) => listingAgeDays(c, id)), [0.1, 2.2, 3.9, 8.5]);
+  const view = (id) => `https://www.linkedin.com/jobs/view/${id}/`;
+  const old = { url: view(TWO_DAYS), title: 'Site Engineer', location: 'London', postedText: '2 hours ago', postedHours: 2 };
+  assert.equal(applyListingAge(c, old), true);
+  assert.deepEqual([old.listedDays, old.postedHours], [2.2, 53]);
+  assert.ok(prescreen(old, c.profile).reasons.some((r) => /Posted 2d ago, outside the 24h window/.test(r.text)));
+  const fresh = { url: view(4495344457), postedText: '1 hour ago', postedHours: 1 };
+  assert.equal(applyListingAge(c, fresh), false);
+  assert.deepEqual([fresh.listedDays, fresh.postedHours], [undefined, 1]);
+  assert.equal(applyListingAge(c, { url: 'https://boards.greenhouse.io/acme/jobs/1', postedText: '2 hours ago', postedHours: 2 }), false, 'only LinkedIn listings are numbered this way');
+  // After a few days of sweeps the tool uses its own measure of how fast the numbers grow.
+  const slow = { idTop: 109e6, idMarks: [1, 2, 3, 4].map((day) => ({ day, top: 97e6 + day * 3e6 })) };
+  assert.equal(listingAgeDays(slow, 103e6), 2);
+
+  // In a sweep: results whose listing is days old are dropped whatever their label says, and a job
+  // already waiting that turns out to be an old listing is marked and scored again.
+  pace.scale = 0;
+  const waiting = { id: 'w1', jid: 'J1', url: view(FOUR_DAYS), title: 'Site Engineer', company: 'Old Co', location: 'London', postedText: '3 hours ago', postedHours: 3,
+    description: siteJd + ' ' + siteJd, details: '', applicants: '', capturedAt: Date.now(), status: 'captured' };
+  waiting.screen = screenJob(waiting, c);
+  const before = waiting.screen.score;
+  c.jobs.push(waiting);
+  c.seq = 2;
+  const cards = [[NEWEST, '1 hour ago'], [TWO_DAYS, '2 hours ago'], [4450276872, '9 hours ago']].map(([id, postedText], i) => ({ id: String(id), title: 'Site Engineer', company: 'Co' + i, location: 'London', postedText }));
+  const listeners = new Set();
+  globalThis.chrome = {
+    tabs: { create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => {},
+      update: async () => { queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' }))); },
+      onUpdated: { addListener: (l) => listeners.add(l), removeListener: (l) => listeners.delete(l) } },
+    scripting: { executeScript: async ({ func }) => [{ result: func.name === 'extractCards' ? { cards, signedOut: false, place: 'United Kingdom' } : null }] },
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${siteJd} ${siteJd}</div>` });
+  try {
+    startSweep(c);
+    for (let i = 0; i < 10 && c.sweep.status === 'running'; i++) await sweepStep(c, 5000);
+  } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
+  const summary = sweepSummary(c);
+  assert.deepEqual([summary.status, summary.results_seen, summary.added_to_queue, summary.listings_older_than_their_label], ['done', 3, 1, 2]);
+  assert.equal(c.jobs.at(-1).url, view(NEWEST));
+  assert.deepEqual([waiting.listedDays, waiting.postedHours], [3.9, 94]);
+  assert.ok(waiting.screen.score < before && waiting.screen.reasons.some((r) => /Stale: posted 4d ago/.test(r.text)), 'the waiting job is scored again as the old listing it is');
+  assert.match(vetPrompt(c, [waiting], null), /Posted: 3 hours ago \(LinkedIn's label\. By its listing number, this listing was created about 4 days ago\)/);
+  assert.equal(snapshot({ clients: [c] })[0].jobs[0].listing_created_days_ago, 3.9);
+  // With a GPT whose own rule is "nothing older than 24 hours", that rule now fires on it.
+  const strict = normalizeModel({ scoring_model: { factors: [{ name: 'Title', weight: 100, levels: [{ label: 'target', percent: 100, when: 'core_title' }] }],
+    hard_blockers: [{ label: 'vacancy older than 24 hours', when: 'posted_over_hours:24' }] } });
+  assert.deepEqual(gptScore(waiting, strict, c.profile).blocked, ['vacancy older than 24 hours']);
+  assert.deepEqual(gptScore(c.jobs.at(-1), strict, c.profile).blocked, []);
 });
 
 console.log(`\n${n} test groups passed`);

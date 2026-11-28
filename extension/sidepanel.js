@@ -385,7 +385,10 @@ function accuracy(c) {
   if (cal.n < 3) return { text: `Checked against ${cal.n} real GPT score${cal.n === 1 ? '' : 's'} so far. It starts correcting itself at 3.`, drifting: false };
   const before = cal.maeRaw > cal.mae + 1 ? ` (${cal.maeRaw} before it corrected itself)` : '';
   // The harder test: the score shown before a job was sent, against what the GPT then gave.
-  const shown = cal.forecast?.n ? ` Since these rules were written, the score shown before sending was off by ${cal.forecast.mae} points on average over ${cal.forecast.n} role${cal.forecast.n === 1 ? '' : 's'}.`
+  const rec = cal.forecast?.recent;
+  const lean = rec?.n && Math.abs(rec.bias) >= 5 ? ` (${rec.bias > 0 ? 'too high' : 'too low'} by ${Math.abs(rec.bias)} on average)` : '';
+  const shown = rec?.n ? ` The harder test: for the last ${rec.n} role${rec.n === 1 ? '' : 's'} sent, the score shown beforehand was off by ${rec.mae} points on average${lean}.`
+      + (cal.forecast.n < rec.n ? ` The GPT has rewritten its rules since ${cal.forecast.n ? 'some' : 'all'} of them, so the next verdicts show how the new rules do.` : '')
     : ' These are the roles the rules were written from; the next verdicts show how well they predict new roles.';
   return { text: `Checked against ${cal.n} real GPT scores: predictions are off by ${cal.mae} points on average${before}${cal.agree != null ? `, and the apply-or-not call matches ${cal.agree}% of the time` : ''}.` + shown,
     drifting: drifting(c) };
@@ -604,7 +607,7 @@ function renderSearches(c, pb, stats) {
 function jobCard(c, j) {
   const set = (status) => () => { j.status = status; commit(); };
   const href = safeUrl(j.url);
-  const meta = [j.company, j.location, j.postedText, j.applicants].filter(Boolean).join(' · ');
+  const meta = [j.company, j.location, j.postedText, j.listedDays ? `listing about ${Math.round(j.listedDays)} days old` : '', j.applicants].filter(Boolean).join(' · ');
   const statusLabel = { captured: 'To vet', sent: 'Sent to GPT', approved: 'Approved', maybe: 'Maybe', rejected: 'Rejected', applied: 'Applied' }[j.status];
   return el('article', { class: 'card job ' + j.status },
     el('div', { class: 'row top' },

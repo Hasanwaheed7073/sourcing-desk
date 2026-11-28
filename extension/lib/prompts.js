@@ -204,7 +204,7 @@ export function vetPrompt(client, jobs, ask = modelAsk(client)) {
 Title: ${j.title}
 Company: ${j.company || 'unknown'}
 Location: ${j.location || 'unknown'}
-Posted: ${j.postedText || 'unknown'}${j.applicants ? '\nApplicants: ' + j.applicants : ''}${j.details ? '\nLinkedIn labels: ' + j.details : ''}
+Posted: ${j.postedText || 'unknown'}${j.listedDays ? ` (LinkedIn's label. By its listing number, this listing was created about ${Math.round(j.listedDays)} days ago)` : ''}${j.applicants ? '\nApplicants: ' + j.applicants : ''}${j.details ? '\nLinkedIn labels: ' + j.details : ''}
 URL: ${j.url}
 Description:
 ${clip(j.description, 3500) || '(not captured, judge from the title and company)'}`).join('\n\n');

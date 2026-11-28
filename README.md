@@ -90,6 +90,7 @@ Anyone holding the token can read and change client search data, so treat it lik
 ## Things to know
 
 - The sweep opens up to 6 LinkedIn search pages with your own signed-in account, at a human pace. Job descriptions are then read from LinkedIn's public copy of each posting, without your account, one at a time (LinkedIn refuses them when they come faster) and capped at 40 per sweep. Automated browsing is against LinkedIn's terms, so use it with that in mind.
+- **"Posted 2 hours ago" is not the age of the job.** It is when LinkedIn last refreshed the listing. LinkedIn numbers its listings in the order they are created, so the sweep reads the real age from the number: a result labelled as hours old whose listing is more than a day and a half old is dropped, and a job already waiting is marked "listing about N days old" and scored as such. Measured on 2026-11-28 against a client GPT that checks each employer's own site: 24 of 62 results labelled as posted within 24 hours were older than that, and the GPT had rejected every one it traced. The check cannot catch an old vacancy that was given a brand-new listing.
 - Capturing by hand always works: on any job page press **Alt+Shift+C** (or **Capture this tab**).
 - The extension never sends anything to the GPT by itself. You copy the prompt and paste the reply.
 

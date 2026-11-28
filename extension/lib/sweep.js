@@ -124,6 +124,56 @@ export async function publicDescription(id) {
 
 const linkedInId = (url) => (String(url || '').match(/linkedin\.com\/jobs\/view\/(?:[^/]*-)?(\d+)/) || [])[1] || '';
 
+// ----- how old a listing really is -----
+// "2 hours ago" on a LinkedIn result is when the listing was last refreshed, not when the job
+// was first advertised. LinkedIn numbers its listings in the order they are created and a
+// refreshed listing keeps its number, so the number gives the age away. Measured on
+// 2026-11-28 against a client GPT that checks each employer's own site: listings it traced to
+// 25 and 24 November were 8.7 and 15.5 million numbers behind the newest (2.2 and 3.9 days at
+// 4 million a day), and one "indexed two weeks ago" was 34 million behind. Of 62 results
+// labelled as posted within 24 hours, 24 were more than a day and a half old. It cannot catch an
+// old vacancy that was given a brand-new listing (one in five that day).
+const ID_RATE = 4e6;      // listing numbers per day, used until the tool has measured its own
+const STALE_DAYS = 1.5;   // from here on a listing is not "posted in the last 24 hours", whatever its label says
+
+// Remembers the highest listing number seen, and one mark a day to measure how fast numbers grow.
+export function noteListingIds(c, ids, now = Date.now()) {
+  const top = Math.max(c.idTop || 0, ...ids.map(Number).filter((n) => n > 0));
+  if (!(top > 0)) return;
+  c.idTop = top;
+  const day = Math.floor(now / 864e5);
+  c.idMarks = [...(c.idMarks || []).filter((m) => m.day !== day), { day, top }].slice(-10);
+}
+function idRate(c) {
+  const m = c.idMarks || [], perDay = [];
+  for (let i = 1; i < m.length; i++) {
+    const days = m[i].day - m[i - 1].day;
+    if (days >= 1 && days <= 3 && m[i].top > m[i - 1].top) perDay.push((m[i].top - m[i - 1].top) / days);
+  }
+  if (perDay.length < 3) return ID_RATE;
+  perDay.sort((a, b) => a - b);
+  return Math.max(2e6, Math.min(7e6, perDay[perDay.length >> 1]));
+}
+// Days since a LinkedIn listing was created, judged by its number; null when it cannot be told.
+export function listingAgeDays(c, id) {
+  const n = Number(id);
+  if (!(n > 0) || !(c.idTop > 0)) return null;
+  return Math.max(0, Math.round(((c.idTop - n) / idRate(c)) * 10) / 10);
+}
+// Gives a job the age it is treated as having: LinkedIn's label, unless the listing's number
+// says it is clearly older. Returns true when the listing is older than its label.
+export function applyListingAge(c, j) {
+  const days = listingAgeDays(c, linkedInId(j.url));
+  const label = parsePosted(j.postedText);
+  if (days != null && days >= STALE_DAYS) {
+    j.listedDays = days;
+    j.postedHours = Math.max(label ?? 0, Math.round(days * 24));
+    return true;
+  }
+  if (j.listedDays != null) { delete j.listedDays; j.postedHours = label; }
+  return false;
+}
+
 // What the public copy of one LinkedIn job says: { description, applicants, details }.
 // The description is '' when there is none.
 // - One request at a time. Measured on 2026-11-28: three within a second had about half
@@ -234,16 +284,28 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
           sw.note = `LinkedIn searched "${res.place}" instead of "${search.where}" for ${sw.wrongPlace} search${sw.wrongPlace === 1 ? '' : 'es'}; those results were ignored.`;
           continue;
         }
+        noteListingIds(c, (res?.cards || []).map((x) => x.id));
         for (const card of res?.cards || []) {
           sw.seen++;
           const j = { url: `https://www.linkedin.com/jobs/view/${card.id}/`, title: card.title, company: card.company, location: card.location,
             postedText: card.postedText, postedHours: parsePosted(card.postedText), description: '' };
+          // A fresh label on a listing whose number says it is days old.
+          if (applyListingAge(c, j)) sw.stale = (sw.stale || 0) + 1;
           const old = j.postedHours != null && j.postedHours > 30;
           const dup = findDuplicate(j, c.jobs) || sw.pending.some((p) => p.id === card.id);
           // With no description yet, a card is only dropped when even its best case cannot reach "maybe".
           const screen = old || dup ? null : screenJob(j, c);
           if (!screen || screen.verdict === 'skip') { sw.skipped++; continue; }
           sw.pending.push({ ...card, rank: screen.score + (screen.gpt ? screen.gpt.upper / 1000 : 0) });
+        }
+        // With every result page read, the newest listing number is known: jobs already waiting are
+        // checked against it too, so one that turns out to be an old listing stops taking a vetting slot.
+        if (!sw.queue.length) {
+          for (const job of c.jobs) {
+            if (!['captured', 'sent'].includes(job.status) || !linkedInId(job.url)) continue;
+            const was = job.listedDays;
+            if (applyListingAge(c, job) || was != null) job.screen = screenJob(job, c);
+          }
         }
       } else if (sw.pending.length) {
         if (!sw.ranked) {
@@ -261,6 +323,7 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
           postedText: card.postedText || '', applicants: read.applicants, details: read.details, description: read.description,
         };
         j.postedHours = parsePosted(j.postedText);
+        applyListingAge(c, j);
         j.remote = /\bremote\b/i.test(j.location);
         const screen = screenJob(j, c);
         if (screen.verdict === 'skip' || findDuplicate(j, c.jobs)) { sw.skipped++; continue; }
@@ -293,6 +356,6 @@ export function sweepSummary(c) {
     results_seen: sw.seen, added_to_queue: sw.added, skipped: sw.skipped, job_pages_read: sw.opened || 0,
     descriptions_repaired: sw.repaired || 0, descriptions_repair_attempted: sw.repairTried || 0,
     descriptions_left_to_repair: sw.repair?.length || 0, requests_linkedin_refused: sw.refused || 0,
-    search_pages_unread: sw.unread || 0, note: sw.note || '',
+    search_pages_unread: sw.unread || 0, listings_older_than_their_label: sw.stale || 0, note: sw.note || '',
   };
 }

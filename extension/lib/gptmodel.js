@@ -546,14 +546,21 @@ export function learn(c) {
 // How far off the score shown before sending turned out to be, for roles the GPT has scored
 // since the current rules were written. The rules were written without these answers, so this
 // says how well they predict new roles; the fit on the roles they were written from does not.
+//   n, mae, bias   for roles scored since the current rules were written (bias above zero: shown too high)
+//   recent         the same for the last 12 forecasts under any set of rules. A GPT often sends
+//                  rewritten rules in the very reply that carries the verdicts, and the record of
+//                  how the previous rules did must not vanish with them.
 export function forecast(c) {
-  const rows = (c.jobs || []).filter((j) => j.vet?.by === 'gpt' && Number.isFinite(j.vet.score) && Number.isFinite(j.vet.predicted) && !vettedBlind(j) && (j.vettedAt || 0) > (c.modelAt || 0));
-  return { n: rows.length, mae: rows.length ? r1(mean(rows.map((j) => Math.abs(j.vet.score - j.vet.predicted)))) : null };
+  const all = (c.jobs || []).filter((j) => j.vet?.by === 'gpt' && Number.isFinite(j.vet.score) && Number.isFinite(j.vet.predicted) && !vettedBlind(j))
+    .sort((a, b) => (a.vettedAt || 0) - (b.vettedAt || 0));
+  const stat = (rows) => ({ n: rows.length, mae: rows.length ? r1(mean(rows.map((j) => Math.abs(j.vet.score - j.vet.predicted)))) : null,
+    bias: rows.length ? r1(mean(rows.map((j) => j.vet.predicted - j.vet.score))) : null });
+  return { ...stat(all.filter((j) => (j.vettedAt || 0) > (c.modelAt || 0))), recent: stat(all.slice(-12)) };
 }
 
 // Bumped whenever the way rules are run or measured changes, so stored predictions and
 // accuracy figures made by an older version are worked out again after an update.
-export const ENGINE_REV = 3;
+export const ENGINE_REV = 4;
 export function refresh(c) {
   if (!c?.model || c.engineRev === ENGINE_REV) return false;
   learn(c);
@@ -654,7 +661,7 @@ export function screenJob(job, client) {
   const cut = cal.cut || th;
   // How far off a prediction can reasonably be: jobs within this margin still go to the GPT. The fit on
   // the roles the rules were written from flatters them, so it never counts for less than 8 points.
-  const margin = clamp(Math.max(cal.mae ?? 8, cal.forecast?.n >= 3 ? cal.forecast.mae : 8), 5, 15);
+  const margin = clamp(Math.max(cal.mae ?? 8, cal.forecast?.recent?.n >= 3 ? cal.forecast.recent.mae : 8), 5, 15);
   const gptVerdict = blocked ? 'skip' : score >= cut.apply ? 'apply' : score >= cut.maybe ? 'maybe' : 'skip';
   const verdict = blocked || upper + margin < th.maybe ? 'skip' : score + margin >= th.apply ? 'vet' : 'borderline';
   // What the GPT would give the job if it were sent now, without its description.

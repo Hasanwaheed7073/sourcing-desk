@@ -23,7 +23,8 @@ function accuracyReport(c) {
     average_error_before_correction: cal.maeRaw, correction: `predicted = ${cal.a} x rules ${cal.b < 0 ? '-' : '+'} ${Math.abs(cal.b)}`,
     // The fit above is measured on the roles the rules were written from. This is the harder test:
     // the score shown before sending, against what the GPT then gave, since these rules were written.
-    scores_shown_before_sending: cal.forecast?.n ? { roles: cal.forecast.n, average_error_points: cal.forecast.mae } : 'none yet',
+    scores_shown_before_sending: cal.forecast?.recent?.n ? { roles: cal.forecast.recent.n, average_error_points: cal.forecast.recent.mae,
+      shown_too_high_by: cal.forecast.recent.bias, of_them_since_these_rules: cal.forecast.n } : 'none yet',
     rules_rewritten_times: c.modelRounds || 0, next_vetting_prompt_also_asks_for: { first: 'scoring rules', correct: 'corrected scoring rules' }[modelAsk(c)] || 'nothing',
     gpt_says_maybe_from: cut.maybe, gpt_says_apply_from: cut.apply, blocked_roles_capped_at: cal.blockCap ?? null,
     rules_on_postings_read: use ? { postings: use.postings, rules_matching_one_or_none: use.rare.length,
@@ -63,7 +64,7 @@ export function snapshot(S) {
       }),
       jobs: c.jobs.filter((j) => j.capturedAt >= since).slice(-150).map((j) => ({
         jid: j.jid, title: j.title, company: j.company, location: j.location, postedText: j.postedText, postedHours: j.postedHours,
-        applicants: j.applicants || '', linkedin_labels: j.details || '',
+        applicants: j.applicants || '', linkedin_labels: j.details || '', listing_created_days_ago: j.listedDays ?? null,
         url: j.url, status: j.status, capturedAt: j.capturedAt, source: j.source || 'user', found_by_search: label[j.searchId] || null,
         prescreen: j.screen ? { score: j.screen.score, verdict: j.screen.verdict, reasons: j.screen.reasons.map((r) => r.sign + ' ' + r.text),
           ...(j.screen.gpt ? { predicted_gpt_verdict: j.screen.gpt.verdict } : {}) } : null,
