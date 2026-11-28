@@ -5,7 +5,7 @@ import { prescreen, parsePosted, canonicalUrl, findDuplicate, yearsRequired, tit
 import { buildPlaybook, searchStats } from '../extension/lib/playbook.js';
 import { intakePrompt, vetPrompt, refinePrompt, brainBrief, scoringPrompt, correctionPrompt } from '../extension/lib/prompts.js';
 import { newClient } from '../extension/lib/store.js';
-import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals, modelAsk, drifting } from '../extension/lib/gptmodel.js';
+import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals, modelAsk, drifting, learn, refresh, ruleUse, ENGINE_REV } from '../extension/lib/gptmodel.js';
 import { applyParts } from '../extension/lib/apply.js';
 import { snapshot } from '../extension/lib/sync.js';
 import { startSweep, sweepStep, sweepSummary, pace } from '../extension/lib/sweep.js';
@@ -216,7 +216,7 @@ await test('gptScore predicts from the rules and knows what it does not know', (
 
   const blocked = gptScore({ ...goodJob, description: longJd + ' We are unable to provide sponsorship. 12+ years of experience required.' }, model, profile);
   assert.deepEqual(blocked.blocked, ['employer will not sponsor']);
-  assert.ok(blocked.raw <= 20 && blocked.caps.length === 1);
+  assert.deepEqual([blocked.raw, blocked.best, blocked.caps.length], [45, 45, 1], 'a blocker decides the verdict, not the number: the cap still gives 45');
   assert.deepEqual(gptScore({ ...goodJob, company: 'Initech' }, model, profile).blocked, ['company is on the avoid list']);
 });
 
@@ -295,6 +295,12 @@ await test('scoring prompts and the connector snapshot', () => {
   const snap = snapshot({ clients: [gptClient] })[0];
   assert.equal(snap.scoring_model.factors.length, 5);
   assert.equal(snap.scoring_accuracy.real_gpt_scores_checked, 8);
+  // Role by role, where the predictions miss: this is how accuracy is checked from outside the browser.
+  const worst = snap.scoring_accuracy.roles[0];
+  assert.equal(snap.scoring_accuracy.roles.length, 8);
+  assert.ok(worst.id && Number.isFinite(worst.gpt) && Number.isFinite(worst.rules) && Number.isFinite(worst.predicted) && worst.factors.length === 5);
+  assert.match(worst.factors[0], /^Role and title fit: \d+\/\d+ \(/);
+  assert.match(snap.scoring_accuracy.correction, /^predicted = [\d.]+ x rules [-+] [\d.]+$/);
   assert.equal(snap.jobs.at(-1).prescreen.predicted_gpt_verdict, gptClient.jobs.at(-1).screen.gpt.verdict);
   assert.equal(snapshot({ clients: [client] })[0].scoring_model, null);
   assert.deepEqual([snap.jobs[0].applicants, snap.jobs[0].linkedin_labels], ['', '']);
@@ -493,6 +499,155 @@ await test('once the rules drift, the vetting prompt asks the GPT to correct the
   assert.match(done, /1 of 1 verdicts applied, scoring model saved/);
   assert.deepEqual([gptClient.correctionAsks, gptClient.modelRounds, modelAsk(gptClient)], [0, 1, null]);
   assert.ok(waitingJob.vet.predicted > 0, 'the prediction kept is the one made before the reply, under the old rules');
+});
+
+// ---------- what the first real set of GPT rules showed (2026-11-28) ----------
+// These rules have the shape a real client GPT sent back. The roles and scores are made up.
+const realShape = () => normalizeModel({ scoring_model: { thresholds: { apply: 80, maybe: 60 }, factors: [
+  { name: 'Sector', weight: 40, looks_at: 'description', default_percent: 75, levels: [
+    { label: 'specialist experience demanded', percent: 20, match: ['proven experience as a site engineer in infrastructure projects'] },
+    { label: 'building work', percent: 100, match: ['residential', 'commercial building'] },
+    { label: 'factory work', percent: 0, match: ['food manufacturing', 'industrial maintenance'] } ] },
+  { name: 'Skills', weight: 30, type: 'count', looks_at: 'description', full_marks_at: 40, default_percent: 40, match: ['setting out', 'health and safety', 'subcontractor', 'quality', 'drawings'] },
+  { name: 'Title', weight: 30, looks_at: 'title', default_percent: 20, levels: [
+    { label: 'target title', percent: 100, when: 'core_title' }, { label: 'near title', percent: 85, when: 'adjacent_title' },
+    { label: 'no description to go on', percent: 0, when: 'no_description' } ] } ],
+  hard_blockers: [{ label: 'reposted vacancy', when: 'reposted' }, { label: 'wrong trade', looks_at: 'title', match: ['site services engineer', 'maintenance engineer'] },
+    { label: 'cannot judge without a description', when: 'no_description' }],
+  caps: [{ label: 'missing job description', when: 'no_description', max_score: 25 },
+    { label: 'standalone quantity surveyor', match: ['quantity surveyor'], when: 'title_not_listed', looks_at: 'title', max_score: 60 }],
+  adjustments: [{ label: 'agency', points: -5, looks_at: 'company', match: ['recruitment'] }] } });
+
+await test('a rule with a phrase and a test needs both', () => {
+  const rules = realShape();
+  const capped = (title) => gptScore({ title, company: 'Co', location: 'London', description: siteJd + ' residential' }, rules, civil).caps.map((c) => c.label);
+  assert.deepEqual(capped('Quantity Surveyor'), ['standalone quantity surveyor']);
+  assert.deepEqual(capped('Assistant Quantity Surveyor'), [], 'a listed title is not a standalone surveyor, though the phrase is in it');
+  assert.deepEqual(capped('Fall Protection Engineer'), [], 'nor is every unlisted title (it was, while either condition was enough)');
+});
+
+await test('rules about a missing description do not sink search results', () => {
+  const c = newClient('Rules');
+  c.profile = civil;
+  c.model = realShape();
+  // A search result: title, company, place and age, no description yet.
+  const card = { title: 'Site Engineer', company: 'Co', location: 'London', postedHours: 3, postedText: '3 hours ago', description: '' };
+  const r = gptScore(card, c.model, civil);
+  assert.deepEqual([r.raw, r.asIs, r.best, r.blocked], [72, 25, 100, []], 'expected with a description, as it stands without one, and at best');
+  const seen = screenJob(card, c);
+  assert.deepEqual([seen.score, seen.verdict, seen.gpt.asIs], [72, 'vet', 25], 'the result is kept so that its description gets read');
+  assert.ok(seen.reasons.some((x) => /Sent without its description the GPT would give about 25/.test(x.text)));
+  // Once the description is there, those rules no longer apply at all.
+  const read = gptScore({ ...card, description: siteJd + ' residential' }, c.model, civil);
+  assert.deepEqual([read.raw, read.asIs, read.caps.length], [100, 100, 0]);
+  // A result the GPT would refuse whatever its description says is still dropped at once.
+  assert.equal(screenJob({ ...card, title: 'Site Services Engineer' }, c).verdict, 'skip');
+  assert.equal(screenJob({ ...card, postedText: 'Reposted 3 hours ago' }, c).verdict, 'skip');
+});
+
+await test('a blocked role keeps its number unless this GPT marks blocked roles down', () => {
+  const c = newClient('Rules');
+  c.profile = civil;
+  c.model = realShape();
+  const job = { title: 'Site Engineer', company: 'Co', location: 'London', postedHours: 3, postedText: 'Reposted 3 hours ago', description: siteJd + ' residential' };
+  let seen = screenJob(job, c);
+  assert.deepEqual([seen.score, seen.verdict, seen.gpt.verdict, seen.gpt.blocked], [100, 'skip', 'skip', true], 'what the GPT reports: a high number and skip');
+  // This GPT gives blocked roles about what the rules say: nothing is capped.
+  const open = [70, 60, 80, 50].map((raw) => ({ raw, actual: raw - 4, verdict: 'skip' }));
+  const same = calibrate([...open, { raw: 76, actual: 74, verdict: 'skip', blocked: true }, { raw: 64, actual: 60, verdict: 'skip', blocked: true }], c.model.thresholds);
+  assert.equal(same.blockCap, null);
+  assert.ok(same.mae < 2, 'blocked roles are part of the fit: ' + same.mae);
+  // Another GPT gives blocked roles next to nothing: their number is capped at what it gave.
+  const low = calibrate([...open, { raw: 76, actual: 10, verdict: 'skip', blocked: true }, { raw: 64, actual: 14, verdict: 'skip', blocked: true }, { raw: 70, actual: 12, verdict: 'skip', blocked: true }], c.model.thresholds);
+  assert.equal(low.blockCap, 12);
+  assert.ok(low.mae < 4, 'and the open roles are fitted on their own: ' + low.mae);
+  c.calib = low;
+  seen = screenJob(job, c);
+  assert.deepEqual([seen.score, seen.verdict], [12, 'skip']);
+});
+
+await test('the label follows the scores from which the GPT really says maybe and apply', () => {
+  // A real pattern: "maybe from 60, apply from 80" on paper, but skip up to 76 and maybe at 78 and 82.
+  const said = [[19, 'skip'], [54, 'skip'], [76, 'skip'], [56, 'skip'], [55, 'skip'], [45, 'skip'], [38, 'skip'], [63, 'skip'], [82, 'maybe'], [49, 'skip'], [78, 'maybe']];
+  const cal = calibrate(said.map(([actual, verdict]) => ({ raw: actual, actual, verdict })), { apply: 80, maybe: 60 });
+  assert.deepEqual(cal.cut, { apply: 83, maybe: 77 });
+  assert.equal(cal.agree, 100);
+  assert.equal(calibrate(said.slice(0, 6).map(([actual, verdict]) => ({ raw: actual, actual, verdict })), { apply: 80, maybe: 60 }).cut, null, 'too few verdicts to tell');
+  const c = newClient('Rules');
+  c.profile = civil;
+  c.model = realShape();
+  const job = { title: 'Project Engineer', company: 'Co', location: 'London', postedHours: 3, postedText: '3 hours ago', description: siteJd };
+  assert.deepEqual([screenJob(job, c).score, screenJob(job, c).gpt.verdict], [96, 'apply']);
+  c.calib = { ...cal, a: 1, b: -26, mae: 6 };
+  const seen = screenJob(job, c);
+  assert.deepEqual([seen.score, seen.gpt.verdict, seen.verdict], [70, 'skip', 'borderline'], 'labelled as this GPT would call it, but still worth a slot by its stated thresholds');
+});
+
+await test('a verdict given without the description is not used to measure the rules', () => {
+  const c = newClient('Rules');
+  c.profile = civil;
+  c.model = realShape();
+  const add = (jid, description) => { const j = { id: jid, jid, title: 'Site Engineer', company: 'Co ' + jid, location: 'London', postedHours: 3, postedText: '3 hours ago', description, url: 'https://x.com/' + jid, capturedAt: Date.now(), status: 'sent' }; j.screen = screenJob(j, c); c.jobs.push(j); return j; };
+  const blind = add('B1', '');
+  ['A1', 'A2', 'A3'].forEach((id) => add(id, siteJd + ' residential'));
+  applyParts(c, { vet: [row('B1', 'maybe', 25), row('A1', 'apply', 90), row('A2', 'apply', 88), row('A3', 'maybe', 79)] });
+  assert.equal(blind.vet.blind, true);
+  assert.equal(c.jobs[1].vet.blind, undefined);
+  // Its description arrives later (the next sweep reads it): the old verdict still says nothing about the rules.
+  blind.description = siteJd + ' residential';
+  assert.equal(learn(c).n, 3);
+  // A verdict recorded before the flag existed is recognised by what the GPT wrote.
+  delete blind.vet.blind;
+  blind.vet.reason = 'The job description is missing, so the essential requirements cannot be counted reliably.';
+  assert.equal(learn(c).n, 3);
+  blind.vet.reason = 'Strong match on site experience.';
+  assert.equal(learn(c).n, 4);
+});
+
+await test('rules that only describe the roles the GPT had in front of it are found and sent back', () => {
+  const c = newClient('Rules');
+  c.profile = civil;
+  c.model = realShape();
+  assert.equal(ruleUse(c), null, 'needs enough postings to say anything');
+  // Twenty postings: most say nothing the Sector factor knows, a few name a sector.
+  for (let i = 0; i < 20; i++) {
+    const plain = siteJd.replace('residential schemes', 'new schemes'); // names no sector the rules know
+    const text = i < 3 ? plain + ' This is a residential development.' : i === 3 ? plantJd : plain;
+    const j = { id: 'p' + i, jid: 'P' + i, title: i === 5 ? 'Quantity Surveyor' : 'Site Engineer', company: i < 2 ? 'Acme Recruitment' : 'Co' + i, location: 'London', postedHours: 3, postedText: '3 hours ago', description: text, url: 'https://x.com/p' + i, capturedAt: Date.now(), status: i < 6 ? 'sent' : 'captured' };
+    j.screen = screenJob(j, c);
+    c.jobs.push(j);
+  }
+  applyParts(c, { vet: [row('P0', 'apply', 70), row('P1', 'maybe', 62), row('P2', 'apply', 72), row('P3', 'skip', 20), row('P4', 'skip', 55), row('P5', 'skip', 40)] });
+  const use = c.modelUse;
+  assert.equal(use.postings, 20);
+  assert.deepEqual(use.factors, [{ name: 'Sector', onDefault: 16 }, { name: 'Title', onDefault: 1 }]);
+  assert.deepEqual(use.rare.map((r) => r.label), ['specialist experience demanded', 'factory work', 'standalone quantity surveyor', 'wrong trade']);
+  const fix = correctionPrompt(c);
+  assert.match(fix, /HOW YOUR RULES BEHAVE ON THE 20 POSTINGS MY TOOL HAS READ FOR THIS CLIENT/);
+  assert.match(fix, /"Sector": no level matched for 16 of the 20 postings/);
+  assert.match(fix, /"specialist experience demanded" \(level of Sector\) matched none of them/);
+  assert.match(fix, /RULES THAT WORK ON POSTINGS YOU HAVE NOT SEEN/);
+  assert.match(fix, /A rule that has both only applies when both are true/);
+  // The first request for rules no longer tells the GPT to hit every score.
+  const first = vetPrompt({ ...c, model: null }, c.jobs.slice(6, 8), 'first');
+  assert.doesNotMatch(first, /must reproduce/);
+  assert.match(first, /without a special rule for any single role/);
+  const snap = snapshot({ clients: [c] })[0].scoring_accuracy;
+  assert.deepEqual(snap.rules_on_postings_read, { postings: 20, rules_matching_one_or_none: 4, factors_mostly_on_default: ['Sector: 16'] });
+});
+
+await test('figures made by an older version are worked out again after an update', () => {
+  const c = newClient('Rules');
+  c.profile = civil;
+  c.model = realShape();
+  const j = { id: 'w', jid: 'W1', title: 'Site Engineer', company: 'Co', location: 'London', postedHours: 3, postedText: '3 hours ago', description: '', url: 'https://x.com/w', capturedAt: Date.now(), status: 'captured',
+    screen: { score: 20, verdict: 'skip', reasons: [], gpt: { verdict: 'skip' } } };
+  c.jobs.push(j);
+  c.engineRev = 1;
+  assert.equal(refresh(c), true);
+  assert.deepEqual([c.engineRev, j.screen.score, j.screen.verdict], [ENGINE_REV, 72, 'vet']);
+  assert.equal(refresh(c), false, 'only once');
+  assert.equal(refresh(newClient('No rules')), false);
 });
 
 // ---------- the sweep, with Chrome and LinkedIn faked ----------

@@ -3,7 +3,7 @@
 // changes the brain queued. The extension stays the only writer of client data.
 import { buildPlaybook, searchStats, GROUPS } from './playbook.js';
 import { sweepSummary } from './sweep.js';
-import { exportModel } from './gptmodel.js';
+import { exportModel, mismatches } from './gptmodel.js';
 
 const dayOf = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
 
@@ -12,6 +12,23 @@ export const emptySync = () => ({ url: '', token: '', ack: [], applied: [], last
 
 export function newToken() {
   return [...crypto.getRandomValues(new Uint8Array(32))].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// How well the rules predict this client's GPT, with every scored role laid out (worst
+// prediction first): the GPT's score, what the rules alone give, and what they counted.
+function accuracyReport(c) {
+  const cal = c.calib, cut = cal.cut || c.model.thresholds, use = c.modelUse;
+  return {
+    real_gpt_scores_checked: cal.n, average_error_points: cal.mae, same_apply_call_percent: cal.agree,
+    average_error_before_correction: cal.maeRaw, correction: `predicted = ${cal.a} x rules ${cal.b < 0 ? '-' : '+'} ${Math.abs(cal.b)}`,
+    gpt_says_maybe_from: cut.maybe, gpt_says_apply_from: cut.apply, blocked_roles_capped_at: cal.blockCap ?? null,
+    rules_on_postings_read: use ? { postings: use.postings, rules_matching_one_or_none: use.rare.length,
+      factors_mostly_on_default: use.factors.filter((f) => f.onDefault >= use.postings * 0.5).map((f) => `${f.name}: ${f.onDefault}`) } : null,
+    roles: mismatches(c, 40).map((m) => ({ id: m.jid, gpt: m.actual, gpt_verdict: m.verdict, rules: m.rules, predicted: m.predicted,
+      ...(m.blocked.length ? { blocked: m.blocked } : {}), ...(m.caps.length ? { caps: m.caps.map((x) => `${x.max}: ${x.label}`) } : {}),
+      ...(m.adjustments.length ? { adjustments: m.adjustments.map((x) => `${x.points > 0 ? '+' : ''}${x.points} ${x.label}`) } : {}),
+      factors: m.parts.map((p) => `${p.name}: ${Math.round(p.points)}/${Math.round(p.weight)}${p.label ? ' (' + p.label + (p.evidence ? ': ' + p.evidence : '') + ')' : ' (default)'}`) })),
+  };
 }
 
 export function snapshot(S) {
@@ -26,7 +43,7 @@ export function snapshot(S) {
       id: c.id, name: c.name, dailyTarget: c.dailyTarget, profile: c.profile, directive: c.directive || null, sweep: sweepSummary(c),
       // How the client's own GPT scores roles, and how well the extension predicts it so far.
       scoring_model: c.model ? exportModel(c.model).scoring_model : null,
-      scoring_accuracy: c.model && c.calib?.n ? { real_gpt_scores_checked: c.calib.n, average_error_points: c.calib.mae, same_apply_call_percent: c.calib.agree } : null,
+      scoring_accuracy: c.model && c.calib?.n ? accuracyReport(c) : null,
       today: {
         date: day,
         approved: todays.filter((j) => j.status === 'approved' || j.status === 'applied').length,

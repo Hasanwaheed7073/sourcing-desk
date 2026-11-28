@@ -55,7 +55,7 @@ const TESTS_HELP = `posted_within_hours:N, posted_over_hours:N, reposted, applic
   in_target_location, outside_target_locations, target_company, avoid_company   (also from the search profile)`;
 
 const DETECTION = `HOW THE TOOL DETECTS THINGS
-The tool cannot read like you do. It only does plain text matching and a few built-in tests. So every level, blocker, cap and adjustment needs at least ONE of these (with both, either one is enough):
+The tool cannot read like you do. It only does plain text matching and a few built-in tests. So every level, blocker, cap and adjustment needs at least ONE of these. A rule that has both only applies when both are true:
 - "match": lower-case words or short phrases that would literally appear in the job's title, company name, location or description. Give several spellings and synonyms. "sales" works; "roles that feel too commercial" does not.
 - "when": one of these built-in tests (you choose the number N). Two tests joined with " and " must both hold.
   ${TESTS_HELP}
@@ -63,7 +63,14 @@ The tool cannot read like you do. It only does plain text matching and a few bui
 "details" are LinkedIn's own labels on the posting, for example "Seniority level: Entry level; Employment type: Contract; Industries: Construction". Seniority is one of internship, entry level, associate, mid-senior level, director, executive.
 Levels are checked top to bottom and the first one that fits wins, so put the most specific first.
 "default_percent" is what the factor earns when no level fits or the posting does not say.
-A factor with "type": "count" earns its points by how many of its "match" phrases the description contains; "full_marks_at" is the percent of them that earns full points. Use it for must-have requirements and skills.`;
+A factor with "type": "count" earns its points by how many of its "match" phrases the description contains; "full_marks_at" is the percent of them that earns full points. Use it for must-have requirements and skills.
+
+RULES THAT WORK ON POSTINGS YOU HAVE NOT SEEN
+My tool runs these rules on hundreds of new postings, not on the ones in this message.
+- A "match" phrase must be short and common: one to three words that many postings share, such as "residential", "piling", "rail", "chartered". Never copy a sentence or a long phrase out of one posting: it will not appear in the next one.
+- Every level, cap and blocker must describe a kind of posting, not one posting. A rule that would only ever fire for a single role you scored is useless to the tool: generalise it or leave it out.
+- Do not add a cap just to reproduce one score. Missing an individual score by 10 to 15 points is fine. Saying nothing useful about a new posting is not.
+- A rule about a missing job description is fine, but the tool only uses it for jobs it could not read, never to rank search results.`;
 
 function profileDigest(p) {
   if (!p) return '(no search profile yet)';
@@ -78,7 +85,7 @@ function scoredHistory(client, limit = 12) {
   const rows = client.jobs.filter((j) => j.vet?.by === 'gpt' && Number.isFinite(j.vet.score))
     .sort((a, b) => (b.vettedAt || 0) - (a.vettedAt || 0)).slice(0, limit);
   if (!rows.length) return '';
-  return `\n\nROLES YOU HAVE ALREADY SCORED FOR THIS CLIENT\nYour rules must reproduce these scores to within about 10 points. Use them to check your weights before you answer.\n`
+  return `\n\nROLES YOU HAVE ALREADY SCORED FOR THIS CLIENT\nUse them to check your weights before you answer: the rules should land within about 10 to 15 points of most of these scores, without a special rule for any single role.\n`
     + rows.map((j) => `- ${j.vet.score} (${j.vet.verdict || j.status}) | ${j.title} @ ${j.company || '?'} | ${j.location || '?'}${j.vet.reason ? ' | ' + clip(j.vet.reason, 160) : ''}`).join('\n');
 }
 
@@ -121,7 +128,13 @@ You scored it ${m.actual} (${m.verdict}). Your written rules give ${m.rules}.${m
 What the rules counted:
 ${m.blocked.length ? m.blocked.map((b) => `- BLOCKER hit: ${b}`).join('\n') + '\n' : ''}${m.parts.map((p) => `- ${p.name}: ${Math.round(p.points)} of ${Math.round(p.weight)}${p.label ? ` (${p.label}${p.evidence ? ': "' + p.evidence + '"' : ''})` : ' (no level matched, default used)'}`).join('\n')}`).join('\n\n');
   const drift = (cal.drift || []).map((d) => `- ${d.name}: across ${d.n} roles you gave ${Math.abs(d.bias)} points ${d.bias > 0 ? 'more' : 'less'} than the rules do (the factor is worth ${Math.round(d.weight)})`).join('\n');
-  return `${drift ? `FACTORS THAT ARE CONSISTENTLY OFF\n${drift}\n\n` : ''}${DETECTION}
+  const use = client.modelUse;
+  const flat = (use?.factors || []).filter((f) => f.onDefault >= use.postings * 0.5)
+    .map((f) => `- "${f.name}": no level matched for ${f.onDefault} of the ${use.postings} postings, so all of those got its default. Add short, common phrases so the tool can tell them apart.`);
+  const rare = (use?.rare || []).slice(0, 14).map((r) => `- "${r.label}" (${r.kind}) matched ${r.n === 0 ? 'none' : 'one'} of them`);
+  const usage = use && (flat.length || rare.length) ? `HOW YOUR RULES BEHAVE ON THE ${use.postings} POSTINGS MY TOOL HAS READ FOR THIS CLIENT\n`
+    + [...flat, ...(rare.length ? ['These rules only describe the roles you had in front of you. Replace their phrases with short, common words, or drop them:', ...rare] : [])].join('\n') + '\n\n' : '';
+  return `${drift ? `FACTORS THAT ARE CONSISTENTLY OFF\n${drift}\n\n` : ''}${usage}${DETECTION}
 
 YOUR CURRENT RULES
 \`\`\`json
@@ -210,7 +223,7 @@ ${clip(j.description, 3500) || '(not captured, judge from the title and company)
 SECOND PART OF YOUR REPLY: HOW YOU SCORE
 My sourcing tool ranks the roles it finds before it sends them to you, so that you mostly see roles you will approve. Today it ranks them with a general checklist, and that does not match how you score. So in the same reply, after the verdicts, write down how you arrive at the fit score for this client, as rules the tool can run by itself.
 
-Describe how you actually score roles for this client in this project: your instructions, the résumé and preferences you hold, and the verdicts you have given here, including the ones in this reply. Do not describe how roles ought to be scored in general. Your rules must reproduce the fit scores you give in this reply to within about 10 points.
+Describe how you actually score roles for this client in this project: your instructions, the résumé and preferences you hold, and the verdicts you have given here, including the ones in this reply. Do not describe how roles ought to be scored in general. Check the rules against the scores you give in this reply: they should land within about 10 to 15 points of most of them, without a special rule for any single role.
 
 Work through these questions, then put the answers under "scoring_model".
 

@@ -7,7 +7,7 @@ import { extractJob } from './lib/extract.js';
 import { emptySync, newToken, museSetupMessage, baseUrl } from './lib/sync.js';
 import { applyParts, runSync } from './lib/apply.js';
 import { startSweep, sweepRunning, sweepStep, badDescription } from './lib/sweep.js';
-import { screenJob, rescore, exportModel, modelAsk, drifting } from './lib/gptmodel.js';
+import { screenJob, rescore, exportModel, modelAsk, drifting, refresh } from './lib/gptmodel.js';
 
 const inExtension = typeof chrome !== 'undefined' && !!chrome.tabs;
 const BATCH = 6;
@@ -274,7 +274,10 @@ function jobDialog(c, data, note) {
 // whose description could not be read goes last, because the GPT cannot judge it (a slot spent
 // on one came back "the job description is missing").
 const readable = (j) => (badDescription(j.description) ? 0 : 1);
-const byScore = (a, b) => readable(b) - readable(a) || (b.screen?.score ?? 0) - (a.screen?.score ?? 0) || b.capturedAt - a.capturedAt;
+// A job the GPT would refuse outright (a hard blocker) keeps the number its rules give it, so
+// it is ordered by its verdict first: jobs worth a vetting slot always come before it.
+const worth = (j) => (j.screen?.verdict === 'skip' && !j.force ? 0 : 1);
+const byScore = (a, b) => worth(b) - worth(a) || readable(b) - readable(a) || (b.screen?.score ?? 0) - (a.screen?.score ?? 0) || b.capturedAt - a.capturedAt;
 
 // The jobs the next vetting prompt carries. Jobs without a description never ride along with
 // jobs that have one: they wait (the next sweep tries to read them again) and are only sent
@@ -314,6 +317,12 @@ function screenBadge(sc) {
   if (sc.gpt) {
     const said = { apply: 'likely apply', maybe: 'likely maybe', skip: 'likely skip' }[sc.gpt.verdict];
     const cls = { apply: 'vet', maybe: 'borderline', skip: 'skip' }[sc.gpt.verdict];
+    if (sc.gpt.blocked) {
+      return el('span', { class: 'badge skip', title: 'A hard blocker in this client\'s GPT scoring model' }, `GPT would skip it: blocker · its rules give ~${sc.score}`);
+    }
+    if (sc.gpt.asIs != null) {
+      return el('span', { class: 'badge borderline', title: 'Predicted from this client\'s GPT scoring model' }, `Needs its description · could score ~${sc.score}`);
+    }
     return el('span', { class: 'badge ' + cls, title: 'Predicted from this client\'s GPT scoring model' }, `GPT would give ~${sc.score} · ${said}`);
   }
   const label = { vet: 'Worth vetting', borderline: 'Borderline', skip: 'Likely skip', unknown: 'Not screened' }[sc.verdict];
@@ -408,6 +417,7 @@ function scoringCard(c) {
   return el('section', { class: 'card' },
     el('div', { class: 'row' }, el('h3', { class: 'grow', text: 'How this client\'s GPT scores' }),
       el('span', { class: 'muted small', text: `apply from ${m.thresholds.apply} · maybe from ${m.thresholds.maybe}` })),
+    c.calib?.cut ? el('p', { class: 'muted small', text: `In its real verdicts so far this GPT has said maybe only from about ${c.calib.cut.maybe} and apply from about ${c.calib.cut.apply}. The "likely" label on each job follows that.` }) : null,
     el('p', { class: acc.drifting ? 'warn' : 'muted small', text: acc.text + (acc.drifting ? ' The rules have drifted from how the GPT really scores. ' + (modelAsk(c) === 'correct' ? 'The next vetting prompt asks the GPT to correct them.' : 'After a few more real scores the vetting prompt asks the GPT to correct them.') + ' You can also send the correction prompt on its own.' : '') }),
     m.factors.map((f) => el('div', { class: 'factor' },
       el('div', { class: 'row' }, el('span', { class: 'grow', text: f.name }), el('span', { class: 'count small', text: `${Math.round(f.weight)} pts` })),
@@ -729,6 +739,7 @@ load().then((state) => {
   S.sync = { ...emptySync(), ...(S.sync || {}) };
   if (!cur()) S.activeId = S.clients[0]?.id || null;
   if (!S.clients.length) V.screen = 'clients';
+  if (S.clients.map(refresh).some(Boolean)) save(S);
   render();
   // While this panel is open it does the syncing; the background worker takes over when it closes.
   doSync(false);

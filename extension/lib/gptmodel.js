@@ -345,53 +345,69 @@ export function exportModel(m) {
 }
 
 // ---------- running the rules ----------
+// Does a rule hold for a posting? true, false, or null when the posting does not say.
+// A rule with both phrases and tests needs both: "title_not_listed" together with the phrase
+// "quantity surveyor" means an unlisted quantity surveyor title, not every unlisted title.
 function holds(r, s, fallbackField) {
-  let unknown = false;
+  let unknown = false, evidence = '';
   if (r.match.length) {
     const f = r.field || fallbackField || 'any';
     const found = r.match.find((p) => hit(s.text[f], p));
-    if (found) return { ok: true, evidence: found };
-    if (!s.complete[f]) unknown = true;
+    if (found) evidence = found;
+    else if (s.complete[f]) return { ok: false, evidence: '' };
+    else unknown = true;
   }
   if (r.tests.length) {
     const res = r.tests.map((t) => TESTS[t.name](s, t.arg));
-    if (res.every((x) => x === true)) return { ok: true, evidence: '' };
-    if (!res.some((x) => x === false)) unknown = true;
+    if (res.some((x) => x === false)) return { ok: false, evidence: '' };
+    if (!res.every((x) => x === true)) unknown = true;
   }
-  return { ok: unknown ? null : false, evidence: '' };
+  return { ok: unknown ? null : true, evidence };
 }
 
+// A rule about the description being missing ("no description: never above 25"). It is true of
+// every search result before its description is fetched, so it says what the GPT would give
+// if the job were sent as it is, not what the job is worth.
+const aboutNoText = (r, s) => !s.hasDesc && r.tests.some((t) => t.name === 'no_description');
+
 // The score the rules give one job.
-//   raw   what the rules add up to, with unknown facts counted at each factor's default
-//   best  the most the job could still score once its unknown facts are known
+//   raw      what the rules add up to, with unknown facts counted at each factor's default
+//   asIs     the same with the rules about a missing description applied: what the GPT would
+//            give if the job were sent without one (equal to raw when there is a description)
+//   best     the most the job could still score once its unknown facts are known
+//   blocked  hard blockers that fired. They decide the verdict (skip); the number stays what the
+//            rules add up to, because that is what a GPT reports: 76 and skip.
 export function gptScore(job, model, profile) {
   const s = signals(job, profile);
   const parts = [];
-  let raw = 0, best = 0, known = 0;
+  let raw = 0, asIs = 0, best = 0, known = 0;
   for (const f of model.factors) {
-    let percent, top, label = '', evidence = '', unknown = false;
+    let percent, now, top, label = '', evidence = '', unknown = false;
     if (f.type === 'count') {
       const found = f.phrases.filter((p) => named(s, f.field, p));
       const got = Math.min(100, ((found.length / f.phrases.length) * 100 * 100) / f.fullAt);
       unknown = !s.complete[f.field];
-      percent = unknown ? Math.max(got, f.def) : got;
+      percent = now = unknown ? Math.max(got, f.def) : got;
       top = unknown ? 100 : got;
       label = `${found.length} of ${f.phrases.length} named`;
       evidence = found.slice(0, 4).join(', ');
     } else {
-      let level = null, open = -1;
+      let level = null, open = -1, noText = null;
       for (const l of f.levels) {
         const r = holds(l, s, f.field);
+        if (r.ok === true && aboutNoText(l, s)) { noText ||= l; open = Math.max(open, ...f.levels.map((x) => x.percent)); continue; }
         if (r.ok === true) { level = l; evidence = r.evidence; break; }
         if (r.ok === null) open = Math.max(open, l.percent);
       }
       percent = level ? level.percent : f.def;
+      now = noText ? noText.percent : percent;
       label = level ? level.label : '';
       unknown = !level && open >= 0;
       top = Math.max(percent, open);
     }
     const points = (f.weight * percent) / 100;
     raw += points;
+    asIs += (f.weight * now) / 100;
     best += (f.weight * top) / 100;
     if (!unknown) known += f.weight;
     parts.push({ name: f.name, weight: f.weight, percent: Math.round(percent), points: r1(points), label, evidence, unknown });
@@ -399,17 +415,25 @@ export function gptScore(job, model, profile) {
   const adjustments = [];
   for (const a of model.adjustments) {
     const r = holds(a, s, 'any');
-    if (r.ok === true) { raw += a.points; best += a.points; adjustments.push({ label: a.label, points: a.points }); }
+    if (r.ok === true && aboutNoText(a, s)) asIs += a.points;
+    else if (r.ok === true) { raw += a.points; asIs += a.points; best += a.points; adjustments.push({ label: a.label, points: a.points }); }
     else if (r.ok === null && a.points > 0) best += a.points;
   }
-  const caps = model.caps.filter((c) => holds(c, s, 'any').ok === true);
-  for (const c of caps) { raw = Math.min(raw, c.max); best = Math.min(best, c.max); }
-  const blocked = model.blockers.filter((b) => holds(b, s, 'any').ok === true).map((b) => b.label || 'hard blocker');
+  const caps = [];
+  for (const c of model.caps) {
+    if (holds(c, s, 'any').ok !== true) continue;
+    asIs = Math.min(asIs, c.max);
+    if (aboutNoText(c, s)) continue;
+    raw = Math.min(raw, c.max);
+    best = Math.min(best, c.max);
+    caps.push({ label: c.label, max: c.max });
+  }
+  const blocked = model.blockers.filter((b) => holds(b, s, 'any').ok === true && !aboutNoText(b, s)).map((b) => b.label || 'hard blocker');
   if (s.avoidCompany) blocked.push('company is on the avoid list');
   raw = clamp(Math.round(raw), 0, 100);
-  best = clamp(Math.round(Math.max(raw, best)), 0, 100);
-  if (blocked.length) { raw = Math.min(raw, 20); best = raw; }
-  return { raw, best, parts, adjustments, caps: caps.map((c) => ({ label: c.label, max: c.max })), blocked, coverage: Math.round(known) };
+  asIs = clamp(Math.round(Math.min(asIs, raw)), 0, 100);
+  best = blocked.length ? raw : clamp(Math.round(Math.max(raw, best)), 0, 100);
+  return { raw, asIs, best, parts, adjustments, caps, blocked, coverage: Math.round(known) };
 }
 
 // ---------- learning from the GPT's real verdicts ----------
@@ -417,32 +441,70 @@ export function gptScore(job, model, profile) {
 // Fits "real score = a x rule score + b" on jobs the GPT has scored. With few examples the
 // correction is pulled towards "no correction", so three odd verdicts cannot swing everything.
 export function calibrate(samples, thresholds) {
-  const out = { n: samples.length, a: 1, b: 0, mae: null, maeRaw: null, agree: null };
+  const out = { n: samples.length, a: 1, b: 0, mae: null, maeRaw: null, agree: null, blockCap: null, cut: null };
   if (!samples.length) return out;
-  const open = samples.filter((s) => !s.blocked);
-  if (open.length >= 3) {
-    const xs = open.map((s) => s.raw), ys = open.map((s) => s.actual);
+  const median = (xs) => { const v = [...xs].sort((p, q) => p - q); return v.length % 2 ? v[(v.length - 1) / 2] : (v[v.length / 2 - 1] + v[v.length / 2]) / 2; };
+  // Some GPTs give a blocked role its ordinary number and say skip (76, skip). Others give it a
+  // very low number. Which kind this one is shows in the blocked roles it has scored: when they
+  // come out far lower than its other roles do against the rules, their number is capped.
+  const open = samples.filter((s) => !s.blocked), shut = samples.filter((s) => s.blocked);
+  const gap = (xs) => mean(xs.map((s) => s.actual - s.raw));
+  if (shut.length >= 2 && gap(shut) <= (open.length >= 3 ? gap(open) : 0) - 15) out.blockCap = Math.round(median(shut.map((s) => s.actual)));
+  const used = out.blockCap == null ? samples : open;
+  if (used.length >= 3) {
+    const xs = used.map((s) => s.raw), ys = used.map((s) => s.actual);
     const mx = mean(xs), my = mean(ys);
     const vx = mean(xs.map((x) => (x - mx) ** 2));
     const cov = mean(xs.map((x, i) => (x - mx) * (ys[i] - my)));
-    const w = open.length / (open.length + 4);
+    const w = used.length / (used.length + 4);
     const slope = vx >= 25 ? clamp(cov / vx, 0.4, 1.6) : 1;
     out.a = Math.round((1 + w * (slope - 1)) * 1000) / 1000;
     out.b = r1(w * (my - out.a * mx));
   }
-  const fix = (s) => (s.blocked ? s.raw : clamp(out.a * s.raw + out.b, 0, 100));
+  const fix = (s) => { const v = clamp(out.a * s.raw + out.b, 0, 100); return s.blocked && out.blockCap != null ? Math.min(v, out.blockCap) : v; };
   out.maeRaw = r1(mean(samples.map((s) => Math.abs(s.actual - s.raw))));
   out.mae = r1(mean(samples.map((s) => Math.abs(s.actual - fix(s)))));
-  if (thresholds) out.agree = Math.round(100 * mean(samples.map((s) => ((!s.blocked && fix(s) >= thresholds.apply) === (s.verdict === 'apply') ? 1 : 0))));
+
+  // The scores from which this GPT really says maybe and apply, read off its own verdicts. They
+  // can sit well above the thresholds it states: one GPT said "maybe from 60" and then gave
+  // skip to 63 and 76 and maybe only to 78 and 82. Used for the "likely ..." label on a job.
+  const yes = (v) => v === 'apply' || v === 'maybe';
+  const best = (isIn) => {
+    const ins = samples.filter((s) => isIn(s.verdict)), outs = samples.filter((s) => !isIn(s.verdict));
+    if (ins.length < 2 || outs.length < 2 || samples.length < 8) return null;
+    let top = null;
+    const marks = [...new Set(samples.map((s) => s.actual))].sort((p, q) => p - q);
+    for (let i = 1; i < marks.length; i++) {
+      const t = Math.ceil((marks[i - 1] + marks[i]) / 2);
+      const right = samples.filter((s) => (s.actual >= t) === isIn(s.verdict)).length;
+      if (!top || right > top.right) top = { t, right };
+    }
+    return top && top.right >= samples.length * 0.8 ? top.t : null;
+  };
+  if (thresholds) {
+    let apply = best((v) => v === 'apply') ?? thresholds.apply;
+    // Scores at or above the apply line that it still did not approve push the line up.
+    const held = samples.filter((s) => s.verdict !== 'apply' && s.actual >= apply).map((s) => s.actual);
+    if (held.length && !samples.some((s) => s.verdict === 'apply')) apply = Math.min(100, Math.max(...held) + 1);
+    const maybe = Math.min(best(yes) ?? thresholds.maybe, apply - 1);
+    if (apply !== thresholds.apply || maybe !== thresholds.maybe) out.cut = { apply, maybe };
+    out.agree = Math.round(100 * mean(samples.map((s) => ((!s.blocked && fix(s) >= apply) === (s.verdict === 'apply') ? 1 : 0))));
+  }
   return out;
 }
 
 const verdictOf = (j) => j.vet?.verdict || (j.status === 'approved' || j.status === 'applied' ? 'apply' : j.status === 'maybe' ? 'maybe' : 'skip');
 
+// A verdict the GPT gave without seeing the job's description. It says nothing about how the
+// GPT scores a posting it can read, so it is not used to measure the rules. (The flag is set
+// when the verdict comes in; the wording check covers verdicts recorded before the flag existed.)
+const BLIND = /description (?:is|was) (?:missing|not (?:available|provided|captured|included))|no (?:job )?description|without (?:a|the|its) (?:job )?description/i;
+const vettedBlind = (j) => !!j.vet?.blind || BLIND.test(j.vet?.reason || '');
+
 // Jobs the client's own GPT has scored, next to what the rules alone say about them.
 function samples(c) {
   if (!c.model) return [];
-  const scored = (c.jobs || []).filter((j) => j.vet && j.vet.by === 'gpt' && Number.isFinite(j.vet.score) && String(j.description || '').trim().length >= 200)
+  const scored = (c.jobs || []).filter((j) => j.vet && j.vet.by === 'gpt' && Number.isFinite(j.vet.score) && String(j.description || '').trim().length >= 200 && !vettedBlind(j))
     .sort((a, b) => (a.vettedAt || 0) - (b.vettedAt || 0)).slice(-80);
   const outOfTen = scored.length > 0 && scored.every((j) => j.vet.score <= 10);
   return scored.map((j) => {
@@ -473,7 +535,43 @@ export function learn(c) {
     if (Math.abs(bias) >= Math.max(3, f.weight * 0.2)) drift.push({ name: f.name, weight: f.weight, bias, n: diffs.length });
   }
   c.calib = { ...fit, drift, at: Date.now() };
+  c.modelUse = ruleUse(c);
+  c.engineRev = ENGINE_REV;
   return c.calib;
+}
+
+// Bumped whenever the way rules are run or measured changes, so stored predictions and
+// accuracy figures made by an older version are worked out again after an update.
+export const ENGINE_REV = 2;
+export function refresh(c) {
+  if (!c?.model || c.engineRev === ENGINE_REV) return false;
+  learn(c);
+  rescore(c);
+  c.engineRev = ENGINE_REV;
+  return true;
+}
+
+// How the rules behave on the postings the tool has read for this client: for each factor,
+// how many postings fell on its default because no level matched, and which rules matched one
+// posting or none. Rules a GPT writes from the handful of roles in front of it tend to quote
+// those roles; this is what shows it, and it goes back to the GPT with the correction request.
+export function ruleUse(c, limit = 80) {
+  const jobs = (c.jobs || []).filter((j) => String(j.description || '').trim().length >= 200).slice(-limit);
+  if (!c.model || jobs.length < 15) return null;
+  const sig = jobs.map((j) => signals(j, c.profile));
+  const fired = (r, field) => sig.filter((s) => holds(r, s, field).ok === true).length;
+  const factors = [], rare = [];
+  for (const f of c.model.factors) {
+    if (f.type === 'count') continue;
+    const counts = f.levels.map((l) => fired(l, f.field));
+    const onDefault = sig.filter((s) => !f.levels.some((l) => holds(l, s, f.field).ok === true)).length;
+    factors.push({ name: f.name, onDefault });
+    f.levels.forEach((l, i) => { if (l.match.length && counts[i] <= 1) rare.push({ kind: 'level of ' + f.name, label: l.label, n: counts[i] }); });
+  }
+  for (const [kind, list] of [['cap', c.model.caps], ['blocker', c.model.blockers], ['adjustment', c.model.adjustments]]) {
+    for (const r of list) { if (!r.match.length) continue; const n = fired(r, 'any'); if (n <= 1) rare.push({ kind, label: r.label, n }); }
+  }
+  return { postings: jobs.length, factors, rare: rare.slice(0, 30) };
 }
 
 // True when enough real scores disagree with the rules that the GPT should rewrite them.
@@ -501,9 +599,10 @@ export function modelAsk(c) {
 export function mismatches(c, limit = 8) {
   const cal = c.calib || {};
   return samples(c).map((s) => {
-    const predicted = s.blocked ? s.raw : Math.round(clamp((cal.a ?? 1) * s.raw + (cal.b ?? 0), 0, 100));
+    const fixed = Math.round(clamp((cal.a ?? 1) * s.raw + (cal.b ?? 0), 0, 100));
+    const predicted = s.blocked && cal.blockCap != null ? Math.min(fixed, cal.blockCap) : fixed;
     return { jid: s.job.jid, title: s.job.title, company: s.job.company, location: s.job.location, predicted, rules: s.raw, actual: s.actual,
-      verdict: s.verdict, reason: s.job.vet.reason || '', parts: s.r.parts, blocked: s.r.blocked, gap: Math.abs(s.actual - s.raw) };
+      verdict: s.verdict, reason: s.job.vet.reason || '', parts: s.r.parts, blocked: s.r.blocked, caps: s.r.caps, adjustments: s.r.adjustments, gap: Math.abs(s.actual - s.raw) };
   }).sort((a, b) => b.gap - a.gap).slice(0, limit);
 }
 
@@ -521,16 +620,24 @@ export function screenJob(job, client) {
   const cal = client.calib || {};
   const fix = (x) => Math.round(clamp((cal.a ?? 1) * x + (cal.b ?? 0), 0, 100));
   const blocked = r.blocked.length > 0;
-  const score = blocked ? r.raw : fix(r.raw);
+  // A blocked job keeps the number the rules give it unless this GPT is known to mark blocked jobs down.
+  const score = blocked && cal.blockCap != null ? Math.min(fix(r.raw), cal.blockCap) : fix(r.raw);
   const upper = blocked ? score : Math.max(score, fix(r.best));
   const th = model.thresholds;
+  // The label follows the scores from which this GPT has really said maybe and apply, once
+  // there are enough verdicts to tell. Whether a job is worth a vetting slot follows the
+  // thresholds the GPT stated, which are the more generous of the two.
+  const cut = cal.cut || th;
   // How far off a prediction can reasonably be: jobs within this margin still go to the GPT.
   const margin = clamp(cal.mae ?? 8, 5, 15);
-  const gptVerdict = blocked ? 'skip' : score >= th.apply ? 'apply' : score >= th.maybe ? 'maybe' : 'skip';
+  const gptVerdict = blocked ? 'skip' : score >= cut.apply ? 'apply' : score >= cut.maybe ? 'maybe' : 'skip';
   const verdict = blocked || upper + margin < th.maybe ? 'skip' : score + margin >= th.apply ? 'vet' : 'borderline';
+  // What the GPT would give the job if it were sent now, without its description.
+  const asIs = r.asIs < r.raw ? Math.min(score, fix(r.asIs)) : null;
 
   const reasons = [];
   for (const b of r.blocked) reasons.push({ sign: '-', text: 'Blocker: ' + b });
+  if (asIs != null) reasons.push({ sign: '!', text: `Sent without its description the GPT would give about ${asIs}` });
   for (const p of r.parts) {
     const detail = [p.label, p.evidence ? `"${p.evidence}"` : ''].filter(Boolean).join(': ');
     reasons.push({ sign: p.unknown ? '!' : p.percent >= 60 ? '+' : p.percent <= 35 ? '-' : '~',
@@ -538,9 +645,9 @@ export function screenJob(job, client) {
   }
   for (const a of r.adjustments) reasons.push({ sign: a.points > 0 ? '+' : '-', text: `${a.label || 'Adjustment'}: ${a.points > 0 ? '+' : ''}${a.points}` });
   for (const c of r.caps) reasons.push({ sign: '-', text: `Capped at ${c.max}: ${c.label}` });
-  if (!blocked && score !== r.raw) reasons.push({ sign: '~', text: `Rules add up to ${r.raw}; corrected to ${score} from ${cal.n} real scores by this GPT` });
+  if (score !== r.raw) reasons.push({ sign: '~', text: `Rules add up to ${r.raw}; corrected to ${score} from ${cal.n} real scores by this GPT` });
   if (!blocked && upper > score + 5) reasons.push({ sign: '!', text: `Could reach ${upper} once the missing details are known` });
-  return { score, verdict, reasons, gpt: { verdict: gptVerdict, rules: r.raw, upper, coverage: r.coverage, blocked } };
+  return { score, verdict, reasons, gpt: { verdict: gptVerdict, rules: r.raw, upper, coverage: r.coverage, blocked, ...(asIs != null ? { asIs } : {}) } };
 }
 
 // Re-scores everything still waiting for a verdict, after the profile, the model or the correction changed.

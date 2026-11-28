@@ -3,7 +3,7 @@
 import { normalizeProfile } from './profile.js';
 import { parsePosted, canonicalUrl, findDuplicate } from './score.js';
 import { syncOnce } from './sync.js';
-import { startSweep, sweepRunning } from './sweep.js';
+import { startSweep, sweepRunning, badDescription } from './sweep.js';
 import { normalizeModel, screenJob, learn, rescore } from './gptmodel.js';
 
 const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : '');
@@ -47,6 +47,8 @@ export function applyParts(c, parts, by = 'gpt') {
         odds: String(r.interview_odds || '').toLowerCase(),
         reason: String(r.reason || ''), angle: String(r.resume_angle || ''), risks: String(r.risks || ''),
         by, verdict: j.status === 'approved' ? 'apply' : j.status === 'maybe' ? 'maybe' : 'skip',
+        // Judged without its description: says nothing about how the GPT scores a posting it can read.
+        ...(badDescription(j.description) ? { blind: true } : {}),
         // What the extension expected before the verdict came in, kept for comparison.
         predicted: j.screen?.gpt ? j.screen.score : null,
         factors: factorPoints(r.factor_scores ?? r.factors),

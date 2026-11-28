@@ -2,6 +2,7 @@ import { load, save } from './lib/store.js';
 import { emptySync } from './lib/sync.js';
 import { runSync } from './lib/apply.js';
 import { sweepRunning, sweepStep } from './lib/sweep.js';
+import { refresh } from './lib/gptmodel.js';
 
 // Clicking the toolbar icon opens the side panel so it stays beside LinkedIn / ChatGPT.
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -34,6 +35,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   try {
     const S = await load();
     S.sync = { ...emptySync(), ...(S.sync || {}) };
+    // After an update, predictions and accuracy figures made by the older version are worked out
+    // again, so what the brain reads is what this version would say. Saved with the first sync below.
+    S.clients.forEach(refresh);
     // Saves, unless a side panel has opened since this tick began: from then on the panel
     // owns the data, and writing over it could undo something the user just did there.
     const keep = async () => { if (!(await panelOpen())) await save(S); };
