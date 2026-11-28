@@ -715,29 +715,42 @@ await test('first rules that only fit the roles they were written from are rewri
 });
 
 // ---------- the sweep, with Chrome and LinkedIn faked ----------
-await test('sweep reads every search first, then opens the strongest roles', async () => {
+await test('sweep reads every result page first, then opens the strongest roles', async () => {
   pace.scale = 0;
   const sweeper = newClient('Dana Reyes');
   sweeper.profile = profile;
   sweeper.model = model;
   const card = (id, title, company, location = 'Austin, TX') => ({ id: String(id), title, company, location, postedText: '2 hours ago' });
-  const pages = [
-    [card(900, 'Product Marketing Intern', 'Foo'), ...Array.from({ length: 30 }, (_, i) => card(100 + i, 'Product Owner', 'Own' + i, 'Dallas, TX'))],
-    [...Array.from({ length: 30 }, (_, i) => card(200 + i, 'Senior Product Manager', 'Core' + i)), card(100, 'Product Owner', 'Own0', 'Dallas, TX')],
-    [card(300, 'Group Product Manager', 'Stretch')],
+  // What LinkedIn shows for each of the three searches, by the "start" number in the address (25 results a
+  // page in real life). The first search has a second page with five more roles and two repeats. The
+  // second gives its first page back again when asked for the second, as when the page number is
+  // ignored. The third never settles, as a frozen background tab would: the script injected into it never returns.
+  const firstPage = [...Array.from({ length: 30 }, (_, i) => card(200 + i, 'Senior Product Manager', 'Core' + i)), card(100, 'Product Owner', 'Own0', 'Dallas, TX')];
+  const shown = [
+    { 0: [card(900, 'Product Marketing Intern', 'Foo'), ...Array.from({ length: 30 }, (_, i) => card(100 + i, 'Product Owner', 'Own' + i, 'Dallas, TX'))],
+      25: [...Array.from({ length: 5 }, (_, i) => card(400 + i, 'Senior Product Manager', 'More' + i)), card(100, 'Product Owner', 'Own0', 'Dallas, TX'), card(101, 'Product Owner', 'Own1', 'Dallas, TX')] },
+    { 0: firstPage, 25: firstPage },
+    null,
   ];
-  let page = -1, tabsClosed = 0;
-  const visited = [];
+  let tabsClosed = 0, at = null;
+  const visited = [], order = [];
   const listeners = new Set();
   globalThis.chrome = {
     tabs: {
       create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => { tabsClosed++; },
-      update: async (id, info) => { visited.push(info.url); if (/jobs\/search/.test(info.url)) page++; queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' }))); },
+      update: async (id, info) => {
+        visited.push(info.url);
+        const u = new URL(info.url);
+        const start = u.searchParams.get('start') || '0';
+        u.searchParams.delete('start');
+        if (!order.includes(u.toString())) order.push(u.toString());
+        at = { search: order.indexOf(u.toString()), start };
+        queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' })));
+      },
       onUpdated: { addListener: (l) => listeners.add(l), removeListener: (l) => listeners.delete(l) },
     },
-    // The third result page never settles, as a frozen background tab would: the script injected into it never returns.
-    scripting: { executeScript: ({ func }) => (page === 2 ? new Promise(() => {})
-      : Promise.resolve([{ result: func.name === 'extractCards' ? { cards: pages[page], signedOut: false, place: 'United States' } : null }])) },
+    scripting: { executeScript: ({ func }) => (!shown[at.search] ? new Promise(() => {})
+      : Promise.resolve([{ result: func.name === 'extractCards' ? { cards: shown[at.search][at.start] || [], signedOut: false, place: 'United States' } : null }])) },
   };
   pace.tabMs = 40;
   // Jobs already in the list, as on a real day: one vetted earlier, then two that were queued
@@ -796,27 +809,33 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   const sw = sweeper.sweep;
   const found = sweeper.jobs.filter((j) => j.source === 'sweep');
   assert.equal(sw.status, 'done', sw.note);
-  assert.equal(sw.seen, 62, 'the two result pages that loaded are read in full');
+  assert.equal(sw.seen, 66, '31 and 30 results on the two first pages that loaded, 5 more on a second page; a result shown twice counts once');
   assert.equal(sw.opened, 40, 'one sweep reads 40 job descriptions at most');
   assert.equal(found.length, 40);
   const titles = found.map((j) => j.title);
   assert.ok(titles.slice(0, 30).every((t) => t === 'Senior Product Manager'), 'core titles from the second search are opened before weaker ones from the first');
   assert.ok(!titles.includes('Product Marketing Intern'));
-  assert.equal(sw.skipped, 62 - 40);
+  assert.equal(sw.skipped, 66 - 40);
   // A result page that never settles is given up on after a time limit instead of hanging the sweep.
   assert.equal(sw.unread, 1);
-  assert.match(sw.note, /1 of 3 LinkedIn search pages could not be read/);
+  assert.match(sw.note, /1 of 5 LinkedIn search pages could not be read/);
   // Progress is written down before each slow page read: the search is already off the list and the tab is on record.
-  assert.deepEqual(saves.slice(0, 3), [{ searchesLeft: 2, tab: 7, repairsLeft: 0 }, { searchesLeft: 1, tab: 7, repairsLeft: 0 }, { searchesLeft: 0, tab: 7, repairsLeft: 0 }]);
+  // (Pages still to read: the second pages of the first two searches join the list as their first pages turn out full.)
+  assert.deepEqual(saves.slice(0, 5).map((x) => [x.searchesLeft, x.tab, x.repairsLeft]), [[2, 7, 0], [2, 7, 0], [2, 7, 0], [1, 7, 0], [0, 7, 0]]);
   // The tab is used for the three result pages only, never for a job page, and is closed once.
-  assert.equal(visited.length, 3);
+  assert.equal(visited.length, 5);
+  // Further pages: the first page of every search is read before the second of any, a search stops
+  // when a page brings nothing new, and the search whose page never loaded is not asked for more.
+  assert.deepEqual(visited.map((u) => new URL(u).searchParams.get('start') || '0'), ['0', '0', '0', '25', '25']);
+  assert.equal(new Set(visited.slice(0, 3)).size, 3);
+  assert.ok(found.some((j) => j.company === 'More0') && found.filter((j) => j.title === 'Senior Product Manager').length === 35, 'roles from a second page are read like any other');
   assert.ok(visited.every((u) => /linkedin\.com\/jobs\/search/.test(u)));
   assert.deepEqual([tabsClosed, sw.tabId], [1, null]);
   // Descriptions: one request at a time, and a refused request is retried instead of lost.
   assert.equal(overlapped, false, 'public copies must never be requested at the same time');
-  assert.equal(sw.refused, 4);
+  assert.equal(sw.refused, 3);
   assert.ok(sw.gap > 900, 'after a refusal the rest of the sweep leaves a longer gap');
-  assert.ok(found.every((j) => j.description.length > 300 && j.screen.gpt), 'every role still gets its description, including the four that were refused once');
+  assert.ok(found.every((j) => j.description.length > 300 && j.screen.gpt), 'every role still gets its description, including the three that were refused once');
   // Repairs: the readable posting gets its description and a fresh score; the one that is gone
   // is tried once, counted, and dropped from repairs after a second miss.
   assert.ok(fixable.description.length > 300 && fixable.screen.gpt, 'a queued role without a description is repaired');
@@ -828,7 +847,8 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   assert.equal(gone.details, undefined, 'a posting that could not be read is asked again next time');
   assert.equal(vetted.description.length, 400);
   const summary = sweepSummary(sweeper);
-  assert.deepEqual([summary.requests_linkedin_refused, summary.descriptions_repair_attempted, summary.descriptions_repaired, summary.job_pages_read], [4, 3, 2, 40]);
+  assert.deepEqual([summary.requests_linkedin_refused, summary.descriptions_repair_attempted, summary.descriptions_repaired, summary.job_pages_read], [3, 3, 2, 40]);
+  assert.equal(summary.result_pages_read, 4);
   assert.equal(summary.search_pages_unread, 1);
   assert.deepEqual(startSweep(sweeper).repair, ['old1'], 'a second sweep tries the missing posting once more, and no longer the roles whose labels are now known');
   gone.repairTries = 2;
@@ -838,6 +858,62 @@ await test('sweep reads every search first, then opens the strongest roles', asy
   await sweepStep(sweeper, 1000);
   assert.equal(sweeper.sweep.status, 'done');
   assert.match(sweeper.sweep.note, /20 minutes/);
+});
+
+await test('a sweep reads at most three pages of a search and fourteen pages in all', async () => {
+  pace.scale = 0;
+  const c = newClient('Deep');
+  c.profile = civil; // four core titles, two adjacent and two stretch: four searches
+  // A LinkedIn where every search always has another full page of results nobody has seen.
+  const visited = [], order = [];
+  let at = null;
+  const listeners = new Set();
+  globalThis.chrome = {
+    tabs: { create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => {},
+      update: async (id, info) => {
+        visited.push(info.url);
+        const u = new URL(info.url);
+        const start = Number(u.searchParams.get('start') || 0);
+        u.searchParams.delete('start');
+        if (!order.includes(u.toString())) order.push(u.toString());
+        at = { search: order.indexOf(u.toString()), start };
+        queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' })));
+      },
+      onUpdated: { addListener: (l) => listeners.add(l), removeListener: (l) => listeners.delete(l) } },
+    scripting: { executeScript: async ({ func }) => [{ result: func.name === 'extractCards' ? { signedOut: false, place: 'United Kingdom',
+      cards: Array.from({ length: 25 }, (_, i) => ({ id: String(1000000 + at.search * 10000 + at.start + i), title: 'Site Engineer', company: `Co ${at.search}-${at.start + i}`, location: 'London', postedText: '2 hours ago' })) } : null }] },
+  };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${siteJd} ${siteJd}</div>` });
+  try {
+    assert.equal(startSweep(c).searchesTotal, 4);
+    for (let i = 0; i < 40 && c.sweep.status === 'running'; i++) await sweepStep(c, 5000);
+  } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
+  const starts = (n) => visited.filter((u) => { const x = new URL(u); x.searchParams.delete('start'); return x.toString() === order[n]; }).map((u) => new URL(u).searchParams.get('start') || '0');
+  assert.deepEqual([0, 1, 2, 3].map(starts), [['0', '25', '50'], ['0', '25', '50'], ['0', '25', '50'], ['0', '25', '50']], 'three pages of each search, never a fourth');
+  const summary = sweepSummary(c);
+  assert.deepEqual([summary.status, summary.result_pages_read, summary.results_seen, summary.job_pages_read, summary.added_to_queue], ['done', 12, 300, 40, 40]);
+
+  // With more searches than that allows, the sweep stops at fourteen pages in all.
+  const wide = newClient('Wide');
+  wide.profile = normalizeProfile({ country: 'United Kingdom', remote_ok: false, locations: ['London, United Kingdom'],
+    titles: { core: ['Site Engineer', 'Setting Out Engineer', 'Section Engineer', 'Project Engineer', 'Assistant Site Manager', 'Assistant Project Manager'],
+      adjacent: ['Assistant Quantity Surveyor', 'Graduate Quantity Surveyor', 'Junior Estimator', 'Assistant Planner'], stretch: ['Graduate Construction Manager'] } });
+  visited.length = 0; order.length = 0;
+  pace.scale = 0;
+  globalThis.chrome = { tabs: { create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => {},
+    update: async (id, info) => { visited.push(info.url); const u = new URL(info.url); const start = Number(u.searchParams.get('start') || 0); u.searchParams.delete('start'); if (!order.includes(u.toString())) order.push(u.toString()); at = { search: order.indexOf(u.toString()), start }; queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' }))); },
+    onUpdated: { addListener: (l) => listeners.add(l), removeListener: (l) => listeners.delete(l) } },
+    scripting: { executeScript: async ({ func }) => [{ result: func.name === 'extractCards' ? { signedOut: false, place: 'United Kingdom',
+      cards: Array.from({ length: 25 }, (_, i) => ({ id: String(2000000 + at.search * 10000 + at.start + i), title: 'Site Engineer', company: `Wide ${at.search}-${at.start + i}`, location: 'London', postedText: '2 hours ago' })) } : null }] } };
+  globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${siteJd} ${siteJd}</div>` });
+  try {
+    assert.equal(startSweep(wide).searchesTotal, 5);
+    for (let i = 0; i < 40 && wide.sweep.status === 'running'; i++) await sweepStep(wide, 5000);
+  } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
+  assert.equal(visited.length, 14);
+  assert.equal(sweepSummary(wide).result_pages_read, 14);
+  assert.deepEqual(visited.slice(0, 5).map((u) => new URL(u).searchParams.get('start') || '0'), ['0', '0', '0', '0', '0'], 'the first page of every search before the second of any');
 });
 
 // ---------- how old a listing really is ----------

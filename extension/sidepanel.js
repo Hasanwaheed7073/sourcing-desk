@@ -96,7 +96,7 @@ function sweepCard(c) {
   const sw = c.sweep;
   const running = sweepRunning(c);
   const line = !sw ? 'Runs the last-24-hours title searches for this client on LinkedIn in a background tab, opens each role that fits, and queues it with its description. Takes a few minutes.'
-    : running ? `Working: ${sw.searchesTotal - sw.queue.length} of ${sw.searchesTotal} searches read, ${sw.pending.length} roles left to open, ${sw.added} added so far.`
+    : running ? `Working: ${sw.searchesTotal - sw.queue.length} of ${sw.searchesTotal} result pages read, ${sw.pending.length} roles left to open, ${sw.added} added so far.`
     : `Last sweep: ${sw.seen} results read, ${sw.added} added to the queue, ${sw.skipped} skipped.${sw.note ? ' ' + sw.note : ''}`;
   return el('section', { class: 'card' },
     el('div', { class: 'row' }, el('h3', { text: 'Automatic LinkedIn sweep' }), el('span', { class: 'grow' }),

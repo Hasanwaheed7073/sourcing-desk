@@ -6,7 +6,12 @@
 import { parsePosted, canonicalUrl, findDuplicate } from './score.js';
 import { screenJob } from './gptmodel.js';
 
-const MAX_SEARCHES = 6;      // result pages read per sweep
+const MAX_SEARCHES = 6;      // title searches per sweep
+// LinkedIn shows 25 results a page and a search for three titles over 24 hours has "99+". Only
+// the first page used to be read. Measured on 2026-11-28: the second page of one search held 25
+// results that were not on the first, 13 of them listings created within the last day and a half.
+const MAX_PAGES = 3;         // result pages read per search
+const MAX_RESULT_PAGES = 14; // result pages read per sweep, all searches together
 const MAX_OPENED = 40;       // job descriptions read per sweep
 const MAX_AGE = 20 * 60000;  // a sweep still unfinished after this long is closed, so nothing stays "running" for ever
 // Tests set scale to 0 so the human-speed pauses take no time, and shorten tabMs.
@@ -269,12 +274,29 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
         await save();
       } else if (sw.queue.length) {
         // Every result page is read before any description is fetched, so the roles that get
-        // one are the most promising of the whole sweep, not just of the first search.
+        // one are the most promising of the whole sweep, not just of the first search or page.
         const search = sw.queue.shift();
         const tabId = await sweepTab(sw);
         await save(true); // the search is off the list and the tab is on record before the slow part
         await go(tabId, search.url);
         const res = await run(tabId, extractCards);
+        // The results on this page that no earlier page of this sweep has shown.
+        const usable = !!res && !res.signedOut && !wrongPlace(search.where, res.place);
+        const known = new Set(sw.ids || []);
+        const fresh = usable ? (res.cards || []).filter((x) => !known.has(String(x.id))) : [];
+        if (usable) {
+          sw.pages = (sw.pages || 0) + 1;
+          sw.ids = [...(sw.ids || []), ...fresh.map((x) => String(x.id))];
+          // A full page of results not seen before means the search has more. Its next page joins the
+          // end of the list, so the first page of every search is read before the second of any.
+          const page = search.page || 1;
+          if ((res.cards || []).length >= 20 && fresh.length >= 10 && page < MAX_PAGES && sw.pages + sw.queue.length < MAX_RESULT_PAGES) {
+            const next = new URL(search.url);
+            next.searchParams.set('start', String(page * 25));
+            sw.queue.push({ ...search, url: next.toString(), page: page + 1 });
+            sw.searchesTotal++;
+          }
+        }
         if (!sw.queue.length) closeTab(sw); // the tab is only needed for result pages
         if (!res) { sw.unread = (sw.unread || 0) + 1; continue; }
         if (res?.signedOut) { finish(sw, 'LinkedIn is not signed in in this Chrome. Sign in to LinkedIn and run the sweep again.'); break; }
@@ -284,28 +306,28 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
           sw.note = `LinkedIn searched "${res.place}" instead of "${search.where}" for ${sw.wrongPlace} search${sw.wrongPlace === 1 ? '' : 'es'}; those results were ignored.`;
           continue;
         }
-        noteListingIds(c, (res?.cards || []).map((x) => x.id));
-        for (const card of res?.cards || []) {
+        noteListingIds(c, fresh.map((x) => x.id));
+        for (const card of fresh) {
           sw.seen++;
           const j = { url: `https://www.linkedin.com/jobs/view/${card.id}/`, title: card.title, company: card.company, location: card.location,
             postedText: card.postedText, postedHours: parsePosted(card.postedText), description: '' };
           // A fresh label on a listing whose number says it is days old.
           if (applyListingAge(c, j)) sw.stale = (sw.stale || 0) + 1;
           const old = j.postedHours != null && j.postedHours > 30;
-          const dup = findDuplicate(j, c.jobs) || sw.pending.some((p) => p.id === card.id);
+          const dup = findDuplicate(j, c.jobs);
           // With no description yet, a card is only dropped when even its best case cannot reach "maybe".
           const screen = old || dup ? null : screenJob(j, c);
           if (!screen || screen.verdict === 'skip') { sw.skipped++; continue; }
           sw.pending.push({ ...card, rank: screen.score + (screen.gpt ? screen.gpt.upper / 1000 : 0) });
         }
+      } else if (!sw.aged) {
         // With every result page read, the newest listing number is known: jobs already waiting are
         // checked against it too, so one that turns out to be an old listing stops taking a vetting slot.
-        if (!sw.queue.length) {
-          for (const job of c.jobs) {
-            if (!['captured', 'sent'].includes(job.status) || !linkedInId(job.url)) continue;
-            const was = job.listedDays;
-            if (applyListingAge(c, job) || was != null) job.screen = screenJob(job, c);
-          }
+        sw.aged = true;
+        for (const job of c.jobs) {
+          if (!['captured', 'sent'].includes(job.status) || !linkedInId(job.url)) continue;
+          const was = job.listedDays;
+          if (applyListingAge(c, job) || was != null) job.screen = screenJob(job, c);
         }
       } else if (sw.pending.length) {
         if (!sw.ranked) {
@@ -353,7 +375,7 @@ export function sweepSummary(c) {
   return {
     status: sw.status, started: new Date(sw.startedAt).toISOString(), finished: sw.finishedAt ? new Date(sw.finishedAt).toISOString() : null,
     searches_left: sw.queue.length, job_pages_left_to_open: sw.pending.length,
-    results_seen: sw.seen, added_to_queue: sw.added, skipped: sw.skipped, job_pages_read: sw.opened || 0,
+    result_pages_read: sw.pages || 0, results_seen: sw.seen, added_to_queue: sw.added, skipped: sw.skipped, job_pages_read: sw.opened || 0,
     descriptions_repaired: sw.repaired || 0, descriptions_repair_attempted: sw.repairTried || 0,
     descriptions_left_to_repair: sw.repair?.length || 0, requests_linkedin_refused: sw.refused || 0,
     search_pages_unread: sw.unread || 0, listings_older_than_their_label: sw.stale || 0, note: sw.note || '',
