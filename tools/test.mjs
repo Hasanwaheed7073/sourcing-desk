@@ -878,11 +878,14 @@ await test('sweep reads every result page first, then opens the strongest roles'
   assert.deepEqual(startSweep(sweeper).repair, ['old1'], 'a second sweep tries the missing posting once more, and no longer the roles whose labels are now known');
   gone.repairTries = 2;
   assert.deepEqual(startSweep(sweeper).repair, []);
-  // Nothing can stay "running" for ever: a sweep left unfinished for 20 minutes is closed.
-  sweeper.sweep.startedAt = Date.now() - 21 * 60000;
+  // Nothing can stay "running" for ever: a sweep left unfinished for 40 minutes is closed (one still working after 39 is not).
+  sweeper.sweep.startedAt = Date.now() - 39 * 60000;
+  await sweepStep(sweeper, 1);
+  assert.notEqual(sweeper.sweep.status === "done" && /40 minutes/.test(sweeper.sweep.note), true);
+  sweeper.sweep.startedAt = Date.now() - 41 * 60000;
   await sweepStep(sweeper, 1000);
   assert.equal(sweeper.sweep.status, 'done');
-  assert.match(sweeper.sweep.note, /20 minutes/);
+  assert.match(sweeper.sweep.note, /40 minutes/);
 });
 
 await test('a sweep reads a search to its last page, up to twelve pages a search and forty-five in all', async () => {

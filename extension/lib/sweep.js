@@ -17,7 +17,9 @@ const MAX_SEARCHES = 8;      // title searches per sweep
 const MAX_PAGES = 12;        // result pages read per search
 const MAX_RESULT_PAGES = 45; // result pages read per sweep, all searches together
 const MAX_OPENED = 40;       // job descriptions read per sweep
-const MAX_AGE = 20 * 60000;  // a sweep still unfinished after this long is closed, so nothing stays "running" for ever
+// A sweep still unfinished after this long is closed, so nothing stays "running" for ever. Reading
+// every page took 12.7 minutes on a quiet Sunday night (2026-11-29); a busy weekday reads more.
+const MAX_AGE = 40 * 60000;
 // Tests set scale to 0 so the human-speed pauses take no time, and shorten tabMs.
 export const pace = { scale: 1, tabMs: 25000 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms * pace.scale));
@@ -232,7 +234,7 @@ function finish(sw, note) {
 export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
   const sw = c.sweep;
   if (!sweepRunning(c)) return false;
-  if (Date.now() - sw.startedAt > MAX_AGE) { finish(sw, 'Stopped: the sweep was still unfinished after 20 minutes.'); return true; }
+  if (Date.now() - sw.startedAt > MAX_AGE) { finish(sw, `Stopped: the sweep was still unfinished after ${MAX_AGE / 60000} minutes.`); return true; }
   const until = Date.now() + budgetMs;
   let saved = Date.now();
   const save = async (now) => { if (hooks.save && (now || Date.now() - saved > 8000)) { saved = Date.now(); await hooks.save(); } };
