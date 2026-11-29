@@ -565,7 +565,7 @@ export function forecast(c) {
 
 // Bumped whenever the way rules are run or measured changes, so stored predictions and
 // accuracy figures made by an older version are worked out again after an update.
-export const ENGINE_REV = 7;
+export const ENGINE_REV = 8;
 export function refresh(c) {
   if (!c?.model || c.engineRev === ENGINE_REV) return false;
   rememberJobs(c);

@@ -182,11 +182,30 @@ export function canonicalUrl(url) {
   } catch { return String(url || ''); }
 }
 
+// One vacancy, whatever listing it is under: employer, title and town. "Costain Group PLC" and
+// "Costain" are one employer, "Greater London (On-site)" and "London Area" one town. A reference
+// number in the title is kept, so "Site Engineer (13572)" and "(12639)" stay two vacancies. The
+// same title from the same employer in the same town counts as the same vacancy, as the GPT
+// treats it ("an identical advertisement was indexed three weeks ago").
+const NOT_A_NAME = new Set(['ltd', 'limited', 'plc', 'llp', 'llc', 'inc', 'group', 'holdings', 'uk', 'ireland', 'and', 'the', 'in', 'co', 'company']);
+function townOf(location) {
+  const first = String(location || '').split(',')[0].replace(/\([^)]*\)/g, ' ');
+  return norm(first).replace(/\b(?:greater|area|metropolitan|region|city of)\b/g, ' ').replace(/\s+/g, ' ').trim();
+}
+export function vacancyKey(job) {
+  const company = norm(job.company).split(' ').filter((w) => w && !NOT_A_NAME.has(w)).join(' ');
+  const title = norm(job.title);
+  return company && title ? `${company}|${title}|${townOf(job.location)}` : '';
+}
+
 export function findDuplicate(job, jobs) {
   const url = canonicalUrl(job.url);
   const ct = norm(job.company) + '|' + norm(job.title);
+  const key = vacancyKey(job);
   return jobs.find((j) => j.id !== job.id && (
     (url && canonicalUrl(j.url) === url) ||
+    // The same vacancy under another listing, or with its place written differently.
+    (key && vacancyKey(j) === key) ||
     // Same employer and title in a different place is a different vacancy, so location must agree too.
     (norm(job.company) && norm(job.title) && norm(j.company) + '|' + norm(j.title) === ct &&
       (!norm(job.location) || !norm(j.location) || norm(job.location) === norm(j.location)))

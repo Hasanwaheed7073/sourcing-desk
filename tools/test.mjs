@@ -945,35 +945,43 @@ await test('a sweep reads at most three pages of a search and fourteen pages in 
 await test('the age of a LinkedIn listing is read from its number, not from its label', async () => {
   const c = newClient('Fresh');
   c.profile = normalizeProfile({ country: 'United Kingdom', remote_ok: false, titles: { core: ['Site Engineer'] }, locations: ['London, United Kingdom'] });
-  // Numbers from a real evening: the newest listing seen, then listings that an employer-site check
-  // had dated two days, four days and about two weeks back while LinkedIn showed all of them as hours old.
-  const NEWEST = 4495857294, TWO_DAYS = 4487192180, FOUR_DAYS = 4480357921, WEEKS = 4461857294;
-  assert.equal(listingAgeDays(c, TWO_DAYS), null, 'nothing to compare with yet');
-  noteListingIds(c, [NEWEST, 4495344457]);
-  assert.deepEqual([4495344457, TWO_DAYS, FOUR_DAYS, WEEKS].map((id) => listingAgeDays(c, id)), [0.1, 2.2, 3.9, 8.5]);
+  // Numbers from a real evening: the newest listing seen, a listing made the evening before, and
+  // listings LinkedIn showed as hours old that were weeks old (at 0.4 million numbers a day, the
+  // fastest LinkedIn's own dates allow, so the age worked out is never more than the real one).
+  const NEWEST = 4495857294, DAY_BEFORE = 4495500000, WEEKS = 4487192180, MONTH = 4480357921, MONTHS = 4461857294;
+  assert.equal(listingAgeDays(c, WEEKS), null, 'nothing to compare with yet');
+  noteListingIds(c, [NEWEST, DAY_BEFORE]);
+  assert.deepEqual([DAY_BEFORE, WEEKS, MONTH, MONTHS].map((id) => listingAgeDays(c, id)), [0.9, 21.7, 38.7, 85]);
   const view = (id) => `https://www.linkedin.com/jobs/view/${id}/`;
-  const old = { url: view(TWO_DAYS), title: 'Site Engineer', location: 'London', postedText: '2 hours ago', postedHours: 2 };
+  const old = { url: view(WEEKS), title: 'Site Engineer', location: 'London', postedText: '2 hours ago', postedHours: 2 };
   assert.equal(applyListingAge(c, old), true);
-  assert.deepEqual([old.listedDays, old.postedHours], [2.2, 53]);
-  assert.ok(prescreen(old, c.profile).reasons.some((r) => /Posted 2d ago, outside the 24h window/.test(r.text)));
-  const fresh = { url: view(4495344457), postedText: '1 hour ago', postedHours: 1 };
+  assert.deepEqual([old.listedDays, old.postedHours], [21.7, 521]);
+  assert.ok(prescreen(old, c.profile).reasons.some((r) => /Stale: posted 22d ago/.test(r.text)));
+  const fresh = { url: view(DAY_BEFORE), postedText: '1 hour ago', postedHours: 1 };
   assert.equal(applyListingAge(c, fresh), false);
   assert.deepEqual([fresh.listedDays, fresh.postedHours], [undefined, 1]);
   assert.equal(applyListingAge(c, { url: 'https://boards.greenhouse.io/acme/jobs/1', postedText: '2 hours ago', postedHours: 2 }), false, 'only LinkedIn listings are numbered this way');
-  // After a few days of sweeps the tool uses its own measure of how fast the numbers grow.
-  const slow = { idTop: 109e6, idMarks: [1, 2, 3, 4].map((day) => ({ day, top: 97e6 + day * 3e6 })) };
-  assert.equal(listingAgeDays(slow, 103e6), 2);
+  // After two days of sweeps the tool uses its own measure of how fast the numbers grow, over the
+  // longest stretch it has (a single quiet day would make every listing look older than it is).
+  const t0 = Date.UTC(2026, 10, 25), slow = {};
+  noteListingIds(slow, [108.2e6], t0);
+  noteListingIds(slow, [108.4e6], t0 + 864e5);
+  assert.equal(listingAgeDays(slow, 108.0e6), 1, 'one day on record: still 0.4 million a day');
+  noteListingIds(slow, [109e6], t0 + 4 * 864e5);
+  assert.equal(listingAgeDays(slow, 108.6e6), 2, '0.8 million over four days: 0.2 million a day');
+  noteListingIds(slow, [109.1e6], t0 + 4 * 864e5 + 36e5);
+  assert.equal(slow.idSeen.length, 3, 'one mark every few hours at most');
 
   // In a sweep: results whose listing is days old are dropped whatever their label says, and a job
   // already waiting that turns out to be an old listing is marked and scored again.
   pace.scale = 0;
-  const waiting = { id: 'w1', jid: 'J1', url: view(FOUR_DAYS), title: 'Site Engineer', company: 'Old Co', location: 'London', postedText: '3 hours ago', postedHours: 3,
+  const waiting = { id: 'w1', jid: 'J1', url: view(MONTH), title: 'Site Engineer', company: 'Old Co', location: 'London', postedText: '3 hours ago', postedHours: 3,
     description: siteJd + ' ' + siteJd, details: '', applicants: '', capturedAt: Date.now(), status: 'captured' };
   waiting.screen = screenJob(waiting, c);
   const before = waiting.screen.score;
   c.jobs.push(waiting);
   c.seq = 2;
-  const cards = [[NEWEST, '1 hour ago'], [TWO_DAYS, '2 hours ago'], [4450276872, '9 hours ago']].map(([id, postedText], i) => ({ id: String(id), title: 'Site Engineer', company: 'Co' + i, location: 'London', postedText }));
+  const cards = [[NEWEST, '1 hour ago'], [WEEKS, '2 hours ago'], [4450276872, '9 hours ago']].map(([id, postedText], i) => ({ id: String(id), title: 'Site Engineer', company: 'Co' + i, location: 'London', postedText }));
   const listeners = new Set();
   globalThis.chrome = {
     tabs: { create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => {},
@@ -990,10 +998,10 @@ await test('the age of a LinkedIn listing is read from its number, not from its 
   const summary = sweepSummary(c);
   assert.deepEqual([summary.status, summary.results_seen, summary.added_to_queue, summary.listings_older_than_their_label], ['done', 3, 1, 2]);
   assert.equal(c.jobs.at(-1).url, view(NEWEST));
-  assert.deepEqual([waiting.listedDays, waiting.postedHours], [3.9, 94]);
-  assert.ok(waiting.screen.score < before && waiting.screen.reasons.some((r) => /Stale: posted 4d ago/.test(r.text)), 'the waiting job is scored again as the old listing it is');
-  assert.match(vetPrompt(c, [waiting], null), /Posted: 3 hours ago \(LinkedIn's label\. By its listing number, this listing was created about 4 days ago\)/);
-  assert.equal(snapshot({ clients: [c] })[0].jobs[0].listing_created_days_ago, 3.9);
+  assert.deepEqual([waiting.listedDays, waiting.postedHours], [38.7, 929]);
+  assert.ok(waiting.screen.score < before && waiting.screen.reasons.some((r) => /Stale: posted 39d ago/.test(r.text)), 'the waiting job is scored again as the old listing it is');
+  assert.match(vetPrompt(c, [waiting], null), /Posted: 3 hours ago \(LinkedIn's label\. By its listing number, this listing was created about 39 days ago\)/);
+  assert.equal(snapshot({ clients: [c] })[0].jobs[0].listing_created_days_ago, 38.7);
   // With a GPT whose own rule is "nothing older than 24 hours", that rule now fires on it.
   const strict = normalizeModel({ scoring_model: { factors: [{ name: 'Title', weight: 100, levels: [{ label: 'target', percent: 100, when: 'core_title' }] }],
     hard_blockers: [{ label: 'vacancy older than 24 hours', when: 'posted_over_hours:24' }] } });
@@ -1010,6 +1018,10 @@ await test('one vacancy is recognised under different listings and spellings', (
   assert.notEqual(k('Tilbury Douglas', 'Site Engineer (13572)', 'Birmingham'), k('Tilbury Douglas', 'Site Engineer (12639)', 'Birmingham'), 'a reference number keeps two vacancies apart');
   assert.notEqual(k('Kier Group', 'Site Engineer', 'Twyford'), k('Kier Group', 'Site Engineer', 'Leeds'));
   assert.equal(k('', 'Site Engineer', 'Leeds'), '', 'no employer, no key');
+  // A job already in the list is not captured again under another listing or another spelling of its place.
+  const had = [{ id: 'a', url: 'https://www.linkedin.com/jobs/view/1/', title: 'Site Engineer', company: 'Costain Group PLC', location: 'Greater Manchester (On-site)' }];
+  assert.ok(findDuplicate({ id: 'b', url: 'https://www.linkedin.com/jobs/view/2/', title: 'Site Engineer', company: 'Costain', location: 'Manchester Area, United Kingdom' }, had));
+  assert.ok(!findDuplicate({ id: 'b', url: 'https://www.linkedin.com/jobs/view/2/', title: 'Site Engineer', company: 'Costain', location: 'Leeds' }, had));
 });
 
 await test('dates the GPT found for the original advert are read from its verdicts', () => {
@@ -1030,31 +1042,38 @@ await test('a vacancy seen more than a day ago is old, whatever listing it comes
   const now = Date.UTC(2026, 10, 29, 9), H = 36e5;
   const make = () => { const c = newClient('Memory'); c.profile = civil; noteListingIds(c, [4500000000], now); return c; };
   const before = { title: 'Graduate Quantity Surveyor', company: 'Board Ltd', location: 'Kilmarnock (On-site)' };
-  const today = { title: 'Graduate Quantity Surveyor', company: 'Board', location: 'Kilmarnock', url: 'https://www.linkedin.com/jobs/view/4499900000/', postedText: '2 hours ago' };
-  // Seen yesterday morning under another, older listing; back today under a brand-new one labelled "2 hours ago".
+  const today = { title: 'Graduate Quantity Surveyor', company: 'Board', location: 'Kilmarnock', url: 'https://www.linkedin.com/jobs/view/4499990000/', postedText: '2 hours ago' };
+  // Seen yesterday morning under another listing; back today under a brand-new one labelled "2 hours ago".
   let c = make();
-  remember(c, before, 4495000000, now - 26.4 * H);
+  remember(c, before, 4499800000, now - 26.4 * H);
   let age = trueAge(c, today, now);
   assert.deepEqual([age.from, Math.round(age.hours), isOld(age)], ['seen', 26, true]);
-  assert.equal(age.note, 'this tool first saw the same vacancy 26 hours ago, under an older LinkedIn listing');
-  assert.equal(age.short, 're-listed: first seen 26 hours ago');
-  // Seen six hours ago: still within the day, so still fresh.
+  assert.equal(age.note, 'this tool saw the same vacancy before, under an older LinkedIn listing: it has been on LinkedIn for at least 26 hours');
+  assert.equal(age.short, 're-listed: at least 26 hours old');
+  // Seen six hours ago: still within the day, so still fresh. Labelled "10 hours ago" when seen: 16 hours.
   c = make();
-  remember(c, before, 4499000000, now - 6 * H);
+  remember(c, before, 4499900000, now - 6 * H);
   assert.equal(isOld(trueAge(c, today, now)), false);
-  // Seen an hour ago, but under a listing whose number shows it is five days old: old too.
   c = make();
-  remember(c, before, 4480000000, now - H);
+  remember(c, { ...before, postedText: '10 hours ago' }, 4499900000, now - 6 * H);
+  assert.deepEqual([Math.round(trueAge(c, today, now).hours), isOld(trueAge(c, today, now))], [16, false]);
+  // Labelled "20 hours ago" when seen six hours ago: on LinkedIn for at least 26 hours, so old.
+  c = make();
+  remember(c, { ...before, postedText: '20 hours ago' }, 4499900000, now - 6 * H);
+  assert.equal(isOld(trueAge(c, today, now)), true);
+  // Seen an hour ago, but under a listing whose number shows it is weeks old: old too.
+  c = make();
+  remember(c, before, 4492000000, now - H);
   age = trueAge(c, today, now);
-  assert.deepEqual([age.from, isOld(age), age.note], ['seen', true, 'an older LinkedIn listing of the same vacancy was created about 5 days ago']);
+  assert.deepEqual([age.from, isOld(age), age.note], ['seen', true, 'an older LinkedIn listing of the same vacancy was created about 20 days ago']);
   // The same title from the same employer in another town is another vacancy.
   c = make();
-  remember(c, { ...before, location: 'Glasgow' }, 4495000000, now - 26 * H);
+  remember(c, { ...before, location: 'Glasgow' }, 4499800000, now - 26 * H);
   assert.equal(isOld(trueAge(c, today, now)), false);
   // The memory forgets what it has not seen for three weeks.
   c = make();
-  remember(c, before, 4495000000, now - 30 * 24 * H);
-  remember(c, { ...before, title: 'Estimator' }, 4495000001, now - 2 * 24 * H);
+  remember(c, before, 4499800000, now - 30 * 24 * H);
+  remember(c, { ...before, title: 'Estimator' }, 4499800001, now - 2 * 24 * H);
   pruneMemory(c, now);
   assert.deepEqual(Object.keys(c.vacancies), ['board|estimator|kilmarnock']);
 });

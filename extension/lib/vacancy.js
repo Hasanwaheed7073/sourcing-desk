@@ -5,36 +5,45 @@
 //   2. the vacancy was re-listed under a new number: this tool saw it earlier under another one;
 //   3. the client's GPT found the original advert elsewhere and said so in a verdict.
 // And a job waiting for a verdict keeps getting older after it was found.
-import { norm, parsePosted } from './score.js';
+import { parsePosted, vacancyKey } from './score.js';
+
+export { vacancyKey };
 
 export const linkedInId = (url) => (String(url || '').match(/linkedin\.com\/jobs\/view\/(?:[^/]*-)?(\d+)/) || [])[1] || '';
 
 // ----- 1. the listing's number -----
 // LinkedIn numbers its listings in the order they are created and a refreshed listing keeps its
-// number. Measured on 2026-11-28 against a client GPT that checks each employer's own site:
-// listings it traced to 25 and 24 November were 8.7 and 15.5 million numbers behind the newest
-// (2.2 and 3.9 days at 4 million a day), and one "indexed two weeks ago" was 34 million behind.
-// Of 62 results labelled as posted within 24 hours, 24 were more than a day and a half old.
-const ID_RATE = 4e6;           // listing numbers per day, used until the tool has measured its own
+// number, so the gap to the newest number seen tells how old a listing is. How fast the numbers
+// grow was first taken from dates the client's GPT quoted from employer sites, which gave 4
+// million a day. That was ten times too fast: an employer site's date is a re-publication, later
+// than the LinkedIn listing. LinkedIn's own public search dates each listing (posted or last
+// refreshed, so it was created on or before that date): measured on 2026-11-28, the numbers grew
+// by at most 0.37 to 0.43 million a day over the ten weeks before, and the newest number seen grew
+// by 0.18 million in the last day. The highest of those is used until the tool has measured its
+// own rate over two days or more, so an estimated age is never more than the real one.
+const ID_RATE = 4e5;           // listing numbers per day, until measured
 export const STALE_DAYS = 1.5; // from here on a listing is not "posted in the last 24 hours", whatever its label says
 
-// Remembers the highest listing number seen, and one mark a day to measure how fast numbers grow.
+// Remembers the highest listing number seen, with when it was seen (one mark every few hours,
+// two weeks of them), to measure how fast the numbers grow.
 export function noteListingIds(c, ids, now = Date.now()) {
   const top = Math.max(c.idTop || 0, ...ids.map(Number).filter((n) => n > 0));
   if (!(top > 0)) return;
   c.idTop = top;
-  const day = Math.floor(now / 864e5);
-  c.idMarks = [...(c.idMarks || []).filter((m) => m.day !== day), { day, top }].slice(-10);
+  const marks = (c.idSeen || []).filter((m) => now - m.t < 14 * 864e5);
+  const last = marks[marks.length - 1];
+  if (!last || now - last.t >= 3 * 36e5) marks.push({ t: now, top });
+  else last.top = Math.max(last.top, top);
+  c.idSeen = marks;
+  delete c.idMarks; // the day-by-day marks of 0.5.x, which could not measure a low rate
 }
+// Over the longest stretch on record, at least two days: a single day can be a quiet weekend.
 function idRate(c) {
-  const m = c.idMarks || [], perDay = [];
-  for (let i = 1; i < m.length; i++) {
-    const days = m[i].day - m[i - 1].day;
-    if (days >= 1 && days <= 3 && m[i].top > m[i - 1].top) perDay.push((m[i].top - m[i - 1].top) / days);
-  }
-  if (perDay.length < 3) return ID_RATE;
-  perDay.sort((a, b) => a - b);
-  return Math.max(2e6, Math.min(7e6, perDay[perDay.length >> 1]));
+  const m = c.idSeen || [];
+  if (m.length < 2) return ID_RATE;
+  const a = m[0], b = m[m.length - 1], days = (b.t - a.t) / 864e5;
+  if (days < 2 || !(b.top > a.top)) return ID_RATE;
+  return Math.max(1e5, Math.min(1e6, (b.top - a.top) / days));
 }
 // Days since a LinkedIn listing was created, judged by its number; null when it cannot be told.
 export function listingAgeDays(c, id) {
@@ -44,35 +53,23 @@ export function listingAgeDays(c, id) {
 }
 
 // ----- 2. every vacancy this tool has seen -----
-// One vacancy, whatever listing it is under: employer, title and town. "Costain Group PLC" and
-// "Costain" are one employer, "Greater London (On-site)" and "London Area" one town. A reference
-// number in the title is kept, so "Site Engineer (13572)" and "(12639)" stay two vacancies. The
-// same title from the same employer in the same town counts as the same vacancy, as the GPT
-// treats it ("an identical advertisement was indexed three weeks ago").
-const NOT_A_NAME = new Set(['ltd', 'limited', 'plc', 'llp', 'llc', 'inc', 'group', 'holdings', 'uk', 'ireland', 'and', 'the', 'in', 'co', 'company']);
-function townOf(location) {
-  const first = String(location || '').split(',')[0].replace(/\([^)]*\)/g, ' ');
-  return norm(first).replace(/\b(?:greater|area|metropolitan|region|city of)\b/g, ' ').replace(/\s+/g, ' ').trim();
-}
-export function vacancyKey(job) {
-  const company = norm(job.company).split(' ').filter((w) => w && !NOT_A_NAME.has(w)).join(' ');
-  const title = norm(job.title);
-  return company && title ? `${company}|${title}|${townOf(job.location)}` : '';
-}
-
+// Keyed by vacancyKey (score.js): employer, title and town.
 const MEMORY_DAYS = 21;    // a vacancy not seen for this long is forgotten (the GPT has quoted adverts three weeks old)
 const MEMORY_MAX = 8000;   // vacancies remembered per client at most (about 1 MB)
 const minute = (ms) => Math.floor(ms / 6e4);
 
-// Notes one sighting. c.vacancies[key] = { f: first seen, l: last seen (minutes), i: oldest listing number, g: date the GPT gave }
+// Notes one sighting. c.vacancies[key] = { f: on LinkedIn since at least, l: last seen (minutes),
+// i: oldest listing number, g: date the GPT gave }. A result seen labelled "10 hours ago" was on
+// LinkedIn ten hours before it was seen.
 export function remember(c, job, id, at = Date.now()) {
   const key = vacancyKey(job);
   if (!key) return null;
   const m = (c.vacancies ||= {});
-  const t = minute(at);
+  const label = job.postedBase != null ? job.postedBase : parsePosted(job.postedText, at);
+  const t = minute(at - (Number.isFinite(label) && label > 0 ? label * 36e5 : 0));
   const e = m[key] || (m[key] = { f: t, l: t, i: 0 });
   if (t < e.f) e.f = t;
-  if (t > e.l) e.l = t;
+  if (minute(at) > e.l) e.l = minute(at);
   const n = Number(id) || 0;
   if (n > 0 && (!e.i || n < e.i)) e.i = n;
   return e;
@@ -155,8 +152,8 @@ export function trueAge(c, job, now = Date.now()) {
   if (e) {
     const older = e.i > 0 && id > 0 && e.i < id;
     const seen = (now - e.f * 6e4) / 3.6e6;
-    if (seen >= 1) take(seen, 'seen', older ? `this tool first saw the same vacancy ${span(seen)} ago, under an older LinkedIn listing` : `this tool first saw it ${span(seen)} ago`,
-      older ? `re-listed: first seen ${span(seen)} ago` : `first seen ${span(seen)} ago`);
+    if (seen >= 1) take(seen, 'seen', older ? `this tool saw the same vacancy before, under an older LinkedIn listing: it has been on LinkedIn for at least ${span(seen)}` : `this tool saw this listing before: it has been on LinkedIn for at least ${span(seen)}`,
+      older ? `re-listed: at least ${span(seen)} old` : `seen before: at least ${span(seen)} old`);
     const d = older ? listingAgeDays(c, e.i) : null;
     if (d != null && d >= STALE_DAYS) take(d * 24, 'seen', `an older LinkedIn listing of the same vacancy was created about ${Math.round(d)} days ago`, `re-listed: older listing about ${Math.round(d)} days old`);
     if (e.g) take((now - e.g * 6e4) / 3.6e6, 'gpt', `the client's GPT found it advertised on ${day(e.g * 6e4)}`, `GPT dated it ${day(e.g * 6e4)}`);

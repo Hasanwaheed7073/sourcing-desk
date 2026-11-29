@@ -12,7 +12,7 @@ export { noteListingIds, listingAgeDays, applyListingAge } from './vacancy.js';
 const MAX_SEARCHES = 6;      // title searches per sweep
 // LinkedIn shows 25 results a page and a search for three titles over 24 hours has "99+". Only
 // the first page used to be read. Measured on 2026-11-28: the second page of one search held 25
-// results that were not on the first, 13 of them listings created within the last day and a half.
+// results that were not on the first.
 const MAX_PAGES = 3;         // result pages read per search
 const MAX_RESULT_PAGES = 14; // result pages read per sweep, all searches together
 const MAX_OPENED = 40;       // job descriptions read per sweep
