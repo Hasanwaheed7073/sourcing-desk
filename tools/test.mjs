@@ -9,7 +9,7 @@ import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRang
 import { vacancyKey, advertisedSince, remember, recall, trueAge, isOld, pruneMemory } from '../extension/lib/vacancy.js';
 import { applyParts } from '../extension/lib/apply.js';
 import { snapshot } from '../extension/lib/sync.js';
-import { startSweep, sweepStep, sweepSummary, pace, noteListingIds, listingAgeDays, applyListingAge } from '../extension/lib/sweep.js';
+import { startSweep, sweepStep, sweepSummary, sweepSearches, sweepTitleGroups, pace, noteListingIds, listingAgeDays, applyListingAge } from '../extension/lib/sweep.js';
 
 let n = 0;
 const test = async (name, fn) => { await fn(); n++; console.log('ok  ' + name); };
@@ -885,10 +885,10 @@ await test('sweep reads every result page first, then opens the strongest roles'
   assert.match(sweeper.sweep.note, /20 minutes/);
 });
 
-await test('a sweep reads at most three pages of a search and fourteen pages in all', async () => {
+await test('a sweep reads a search to its last page, up to twelve pages a search and forty-five in all', async () => {
   pace.scale = 0;
   const c = newClient('Deep');
-  c.profile = civil; // four core titles, two adjacent and two stretch: four searches
+  c.profile = civil; // "Site Engineer" covers "Graduate Site Engineer": three searches
   // A LinkedIn where every search always has another full page of results nobody has seen.
   const visited = [], order = [];
   let at = null;
@@ -911,34 +911,66 @@ await test('a sweep reads at most three pages of a search and fourteen pages in 
   const realFetch = globalThis.fetch;
   globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${siteJd} ${siteJd}</div>` });
   try {
-    assert.equal(startSweep(c).searchesTotal, 4);
-    for (let i = 0; i < 40 && c.sweep.status === 'running'; i++) await sweepStep(c, 5000);
+    assert.equal(startSweep(c).searchesTotal, 3);
+    for (let i = 0; i < 60 && c.sweep.status === 'running'; i++) await sweepStep(c, 5000);
   } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
-  const starts = (n) => visited.filter((u) => { const x = new URL(u); x.searchParams.delete('start'); return x.toString() === order[n]; }).map((u) => new URL(u).searchParams.get('start') || '0');
-  assert.deepEqual([0, 1, 2, 3].map(starts), [['0', '25', '50'], ['0', '25', '50'], ['0', '25', '50'], ['0', '25', '50']], 'three pages of each search, never a fourth');
+  const starts = (k) => visited.filter((u) => { const x = new URL(u); x.searchParams.delete('start'); return x.toString() === order[k]; }).map((u) => Number(new URL(u).searchParams.get('start') || 0));
+  const twelve = Array.from({ length: 12 }, (_, i) => i * 25);
+  assert.deepEqual([0, 1, 2].map(starts), [twelve, twelve, twelve], 'twelve pages of each search, never a thirteenth');
+  assert.deepEqual(visited.slice(0, 3).map((u) => new URL(u).searchParams.get('start') || '0'), ['0', '0', '0'], 'the first page of every search before the second of any');
   const summary = sweepSummary(c);
-  assert.deepEqual([summary.status, summary.result_pages_read, summary.results_seen, summary.job_pages_read, summary.added_to_queue], ['done', 12, 300, 40, 40]);
+  assert.deepEqual([summary.status, summary.result_pages_read, summary.results_seen, summary.job_pages_read, summary.added_to_queue], ['done', 36, 900, 40, 40]);
+  // What each search brought, so it can be seen which ones find new roles.
+  assert.deepEqual(summary.searches.map((x) => [x.label, x.pages, x.results]), [
+    ['Site Engineer, Assistant Project Manager, Assistant Quantity Surveyor', 12, 300], ['Project Engineer, Project Coordinator', 12, 300], ['Assistant Site Manager, Section Engineer', 12, 300]]);
+  assert.equal(summary.searches.reduce((p, x) => p + x.fresh, 0), 900);
+  assert.equal(summary.searches.reduce((p, x) => p + x.added, 0), 40);
 
-  // With more searches than that allows, the sweep stops at fourteen pages in all.
+  // With more searches than that allows, the sweep stops at forty-five pages in all.
   const wide = newClient('Wide');
   wide.profile = normalizeProfile({ country: 'United Kingdom', remote_ok: false, locations: ['London, United Kingdom'],
     titles: { core: ['Site Engineer', 'Setting Out Engineer', 'Section Engineer', 'Project Engineer', 'Assistant Site Manager', 'Assistant Project Manager'],
       adjacent: ['Assistant Quantity Surveyor', 'Graduate Quantity Surveyor', 'Junior Estimator', 'Assistant Planner'], stretch: ['Graduate Construction Manager'] } });
   visited.length = 0; order.length = 0;
   pace.scale = 0;
-  globalThis.chrome = { tabs: { create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => {},
-    update: async (id, info) => { visited.push(info.url); const u = new URL(info.url); const start = Number(u.searchParams.get('start') || 0); u.searchParams.delete('start'); if (!order.includes(u.toString())) order.push(u.toString()); at = { search: order.indexOf(u.toString()), start }; queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' }))); },
-    onUpdated: { addListener: (l) => listeners.add(l), removeListener: (l) => listeners.delete(l) } },
+  globalThis.chrome = {
+    tabs: { create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => {},
+      update: async (id, info) => {
+        visited.push(info.url);
+        const u = new URL(info.url);
+        const start = Number(u.searchParams.get('start') || 0);
+        u.searchParams.delete('start');
+        if (!order.includes(u.toString())) order.push(u.toString());
+        at = { search: order.indexOf(u.toString()), start };
+        queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' })));
+      },
+      onUpdated: { addListener: (l) => listeners.add(l), removeListener: (l) => listeners.delete(l) } },
     scripting: { executeScript: async ({ func }) => [{ result: func.name === 'extractCards' ? { signedOut: false, place: 'United Kingdom',
-      cards: Array.from({ length: 25 }, (_, i) => ({ id: String(2000000 + at.search * 10000 + at.start + i), title: 'Site Engineer', company: `Wide ${at.search}-${at.start + i}`, location: 'London', postedText: '2 hours ago' })) } : null }] } };
+      cards: Array.from({ length: 25 }, (_, i) => ({ id: String(2000000 + at.search * 10000 + at.start + i), title: 'Site Engineer', company: `Co ${at.search}-${at.start + i}`, location: 'London', postedText: '2 hours ago' })) } : null }] },
+  };
   globalThis.fetch = async () => ({ ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${siteJd} ${siteJd}</div>` });
   try {
     assert.equal(startSweep(wide).searchesTotal, 5);
-    for (let i = 0; i < 40 && wide.sweep.status === 'running'; i++) await sweepStep(wide, 5000);
+    for (let i = 0; i < 80 && wide.sweep.status === 'running'; i++) await sweepStep(wide, 5000);
   } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
-  assert.equal(visited.length, 14);
-  assert.equal(sweepSummary(wide).result_pages_read, 14);
+  assert.equal(visited.length, 45);
+  assert.equal(sweepSummary(wide).result_pages_read, 45);
   assert.deepEqual(visited.slice(0, 5).map((u) => new URL(u).searchParams.get('start') || '0'), ['0', '0', '0', '0', '0'], 'the first page of every search before the second of any');
+});
+
+await test('a sweep also searches the titles the GPT wrote into its search strings', () => {
+  const p = normalizeProfile({ country: 'United Kingdom', title_exclude: ['Senior'],
+    titles: { core: ['Graduate Site Engineer', 'Site Engineer', 'Assistant Quantity Surveyor'], adjacent: ['Junior Estimator', 'Senior Planner'], stretch: [] },
+    boolean_strings: ['("Assistant Quantity Surveyor" OR "Junior Quantity Surveyor" OR "Assistant Cost Manager") AND (construction OR building)',
+      '("Junior Planner" OR "Graduate Planner") AND ("Microsoft Project" OR "Primavera P6")',
+      '("Graduate Site Engineer" OR "Senior Site Engineer") AND residential',
+      'Planning Engineer AND construction'] });
+  // Covered titles and excluded words are left out; skills ("Primavera P6") are not titles.
+  assert.deepEqual(sweepTitleGroups(p), [['Site Engineer', 'Assistant Quantity Surveyor'], ['Junior Estimator'], [],
+    ['Junior Quantity Surveyor', 'Assistant Cost Manager', 'Junior Planner', 'Graduate Planner']]);
+  assert.deepEqual(sweepSearches(p).map((x) => new URL(x.url).searchParams.get('keywords')), [
+    '"Site Engineer" OR "Assistant Quantity Surveyor" in United Kingdom', '"Junior Estimator" in United Kingdom',
+    '"Junior Quantity Surveyor" OR "Assistant Cost Manager" OR "Junior Planner" in United Kingdom', '"Graduate Planner" in United Kingdom']);
 });
 
 // ---------- how old a listing really is ----------

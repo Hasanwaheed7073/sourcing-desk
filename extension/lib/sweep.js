@@ -3,18 +3,19 @@
 // fetches the description of the strongest from LinkedIn's public copy of each posting.
 // It works in small steps so the background worker can do it on its one-minute timer,
 // and writes its progress down as it goes so a stopped worker loses seconds, not the sweep.
-import { parsePosted, canonicalUrl, findDuplicate } from './score.js';
+import { parsePosted, canonicalUrl, findDuplicate, norm, has } from './score.js';
 import { screenJob, ageWaiting } from './gptmodel.js';
 import { linkedInId, noteListingIds, ageJob, remember, rememberJobs, pruneMemory } from './vacancy.js';
 // The listing-age helpers lived here before vacancy.js; older callers still import them from this file.
 export { noteListingIds, listingAgeDays, applyListingAge } from './vacancy.js';
 
-const MAX_SEARCHES = 6;      // title searches per sweep
-// LinkedIn shows 25 results a page and a search for three titles over 24 hours has "99+". Only
-// the first page used to be read. Measured on 2026-11-28: the second page of one search held 25
-// results that were not on the first.
-const MAX_PAGES = 3;         // result pages read per search
-const MAX_RESULT_PAGES = 14; // result pages read per sweep, all searches together
+const MAX_SEARCHES = 8;      // title searches per sweep
+// LinkedIn shows 25 results a page, ranked by relevance, not by date, and a search for three
+// titles over 24 hours runs to about 9 to 13 pages. Most results are old listings refreshed to look
+// new; the new ones are spread through all the pages. Measured on 2026-11-29 for one search: 1 new
+// listing in 25 on page 1, 4 on page 4, 4 on page 8. So a search is read to its last page.
+const MAX_PAGES = 12;        // result pages read per search
+const MAX_RESULT_PAGES = 45; // result pages read per sweep, all searches together
 const MAX_OPENED = 40;       // job descriptions read per sweep
 const MAX_AGE = 20 * 60000;  // a sweep still unfinished after this long is closed, so nothing stays "running" for ever
 // Tests set scale to 0 so the human-speed pauses take no time, and shorten tabMs.
@@ -22,11 +23,34 @@ export const pace = { scale: 1, tabMs: 25000 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms * pace.scale));
 const chunk = (a, n) => { const out = []; for (let i = 0; i < a.length; i += n) out.push(a.slice(i, i + n)); return out; };
 
+// The last word of a job title, to tell titles from skills in a boolean string ("Junior Planner"
+// is a title, "Primavera P6" is not).
+const ROLE = /\b(?:engineer|manager|surveyor|co-?ordinator|planner|estimator|analyst|consultant|specialist|officer|assistant|designer|developer|technician|supervisor|administrator|controller|lead|director|architect|scientist|associate|executive|representative|agent|advisor|adviser|buyer|accountant|nurse|teacher|inspector|operator|foreman|graduate|trainee|clerk|writer|editor|producer|researcher|lecturer|therapist|pharmacist|solicitor|paralegal|recruiter|partner|owner|head|strategist|marketer|programmer|tester|auditor|actuary|economist|statistician|modeller|modeler|draughtsman|draftsman|technologist|physician|midwife|worker|chef|driver|mechanic|electrician|plumber|carpenter|joiner|operative|fitter|welder|receptionist|secretary|coach|instructor|trainer|practitioner)s?$/i;
+
+// The titles a sweep searches for, in groups: each of the profile's title lists, then the titles
+// the client's GPT wrote into its boolean search strings but not into those lists. (For one client
+// these held "Junior Planner" and "Assistant Cost Manager", which its GPT scored 91 and 80, and
+// the sweep had never searched for.) A title is left out when another title in the same search
+// work covers it: a search for "Site Engineer" also finds "Graduate Site Engineer".
+export function sweepTitleGroups(profile) {
+  const t = profile?.titles || {};
+  const banned = (profile?.title_exclude || []).map(norm).filter(Boolean);
+  const ok = (x) => { const n = norm(x); return n && !banned.some((w) => has(n, w)); };
+  const covered = (x, list) => list.some((y) => y !== x && norm(y) !== norm(x) && has(norm(x), norm(y)));
+  const tidy = (list) => { const seen = new Set(); return list.filter((x) => { const n = norm(x); if (!ok(x) || seen.has(n)) return false; seen.add(n); return true; }); };
+  const lists = [t.core, t.adjacent, t.stretch].map((l) => tidy(l || [])).map((l) => l.filter((x) => !covered(x, l)));
+  const listed = lists.flat();
+  const extra = tidy((profile?.boolean_strings || []).flatMap((b) => {
+    const first = (String(b).match(/\(([^()]*)\)/) || [])[1] ?? String(b); // the first group of a boolean string names the titles
+    return [...first.matchAll(/"([^"]{3,60})"/g)].map((m) => m[1].trim()).filter((x) => ROLE.test(x));
+  })).filter((x) => !listed.some((y) => norm(y) === norm(x)) && !covered(x, listed));
+  return [...lists, extra.filter((x) => !covered(x, extra))];
+}
+
 // Country-wide title searches. Title groups are small so LinkedIn's OR matching stays sharp.
 export function sweepSearches(profile) {
   if (!profile) return [];
-  const t = profile.titles || {};
-  const groups = [...chunk(t.core || [], 3), ...chunk(t.adjacent || [], 3), ...chunk(t.stretch || [], 3)].slice(0, MAX_SEARCHES);
+  const groups = sweepTitleGroups(profile).flatMap((l) => chunk(l, 3)).slice(0, MAX_SEARCHES);
   const where = profile.country || (profile.locations || [])[0]?.name || '';
   return groups.map((g) => {
     const p = new URLSearchParams({ keywords: g.map((x) => `"${x}"`).join(' OR '), f_TPR: 'r86400', sortBy: 'DD' });
@@ -236,19 +260,23 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
         const search = sw.queue.shift();
         const tabId = await sweepTab(sw);
         await save(true); // the search is off the list and the tab is on record before the slow part
+        if ((search.page || 1) > 1) await sleep(1500 + Math.random() * 2500); // paging on, at a person's pace
         await go(tabId, search.url);
         const res = await run(tabId, extractCards);
         // The results on this page that no earlier page of this sweep has shown.
         const usable = !!res && !res.signedOut && !wrongPlace(search.where, res.place);
         const known = new Set(sw.ids || []);
         const fresh = usable ? (res.cards || []).filter((x) => !known.has(String(x.id))) : [];
+        const tally = usable ? (sw.yields ||= {})[search.label] ||= { pages: 0, results: 0, fresh: 0, added: 0 } : null;
         if (usable) {
           sw.pages = (sw.pages || 0) + 1;
+          tally.pages++;
+          tally.results += fresh.length;
           sw.ids = [...(sw.ids || []), ...fresh.map((x) => String(x.id))];
           // A full page of results not seen before means the search has more. Its next page joins the
           // end of the list, so the first page of every search is read before the second of any.
           const page = search.page || 1;
-          if ((res.cards || []).length >= 20 && fresh.length >= 10 && page < MAX_PAGES && sw.pages + sw.queue.length < MAX_RESULT_PAGES) {
+          if ((res.cards || []).length >= 20 && fresh.length >= 5 && page < MAX_PAGES && sw.pages + sw.queue.length < MAX_RESULT_PAGES) {
             const next = new URL(search.url);
             next.searchParams.set('start', String(page * 25));
             sw.queue.push({ ...search, url: next.toString(), page: page + 1 });
@@ -284,7 +312,8 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
           // With no description yet, a card is only dropped when even its best case cannot reach "maybe".
           const screen = old || dup ? null : screenJob(j, c);
           if (!screen || screen.verdict === 'skip') { sw.skipped++; continue; }
-          sw.pending.push({ ...card, rank: screen.score + (screen.gpt ? screen.gpt.upper / 1000 : 0) });
+          if (tally) tally.fresh++;
+          sw.pending.push({ ...card, from: search.label, rank: screen.score + (screen.gpt ? screen.gpt.upper / 1000 : 0) });
         }
       } else if (!sw.aged) {
         // With every result page read, the newest listing number is known: jobs already waiting are
@@ -314,6 +343,7 @@ export async function sweepStep(c, budgetMs = 40000, hooks = {}) {
         c.jobs.push({ ...j, id: 'j' + Date.now().toString(36) + sw.opened, jid: 'J' + c.seq++, searchId: null, source: 'sweep',
           capturedAt: Date.now(), screen, status: 'captured' });
         sw.added++;
+        if (card.from && sw.yields?.[card.from]) sw.yields[card.from].added++;
         await save();
       } else {
         const unread = sw.unread ? `${sw.unread} of ${sw.searchesTotal} LinkedIn search pages could not be read.` : '';
@@ -337,7 +367,11 @@ export function sweepSummary(c) {
   return {
     status: sw.status, started: new Date(sw.startedAt).toISOString(), finished: sw.finishedAt ? new Date(sw.finishedAt).toISOString() : null,
     searches_left: sw.queue.length, job_pages_left_to_open: sw.pending.length,
-    result_pages_read: sw.pages || 0, results_seen: sw.seen, added_to_queue: sw.added, skipped: sw.skipped, job_pages_read: sw.opened || 0,
+    result_pages_read: sw.pages || 0,
+    // What each search brought: result pages read, results not seen earlier in the sweep, new listings
+    // worth a description (not old, not already in the list), and roles added.
+    searches: Object.entries(sw.yields || {}).map(([label, y]) => ({ label, ...y })),
+    results_seen: sw.seen, added_to_queue: sw.added, skipped: sw.skipped, job_pages_read: sw.opened || 0,
     descriptions_repaired: sw.repaired || 0, descriptions_repair_attempted: sw.repairTried || 0,
     descriptions_left_to_repair: sw.repair?.length || 0, requests_linkedin_refused: sw.refused || 0,
     search_pages_unread: sw.unread || 0, listings_older_than_their_label: sw.stale || 0, vacancies_seen_more_than_a_day_before: sw.relisted || 0,
