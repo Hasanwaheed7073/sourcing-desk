@@ -5,6 +5,15 @@ import { PROFILE_SHAPE } from './profile.js';
 import { GROUPS } from './playbook.js';
 import { exportModel, mismatches, modelAsk, drifting, overfit, forecastsOff } from './gptmodel.js';
 
+// "3 hours ago" was LinkedIn's label when the job was found; say so when that was a while back,
+// and say why the job is older than its label when the tool knows.
+function postedLine(j, now = Date.now()) {
+  const waited = j.capturedAt ? (now - j.capturedAt) / 3.6e6 : 0;
+  const label = waited >= 3 ? `LinkedIn's label when this tool found it ${waited < 36 ? Math.round(waited) + ' hours' : Math.round(waited / 24) + ' days'} ago` : "LinkedIn's label";
+  const why = j.ageNote ? j.ageNote.charAt(0).toUpperCase() + j.ageNote.slice(1) : '';
+  if (!j.postedText) return why ? `unknown (${why})` : 'unknown';
+  return `${j.postedText} (${label}${why ? '. ' + why : ''})`;
+}
 const clip = (s, n) => (String(s || '').length > n ? String(s).slice(0, n) + ' […]' : String(s || ''));
 
 // ---------- teaching the extension how this client's GPT scores ----------
@@ -204,7 +213,7 @@ export function vetPrompt(client, jobs, ask = modelAsk(client)) {
 Title: ${j.title}
 Company: ${j.company || 'unknown'}
 Location: ${j.location || 'unknown'}
-Posted: ${j.postedText || 'unknown'}${j.listedDays ? ` (LinkedIn's label. By its listing number, this listing was created about ${Math.round(j.listedDays)} days ago)` : ''}${j.applicants ? '\nApplicants: ' + j.applicants : ''}${j.details ? '\nLinkedIn labels: ' + j.details : ''}
+Posted: ${postedLine(j)}${j.applicants ? '\nApplicants: ' + j.applicants : ''}${j.details ? '\nLinkedIn labels: ' + j.details : ''}
 URL: ${j.url}
 Description:
 ${clip(j.description, 3500) || '(not captured, judge from the title and company)'}`).join('\n\n');

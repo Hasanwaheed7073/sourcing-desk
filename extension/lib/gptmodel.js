@@ -7,6 +7,7 @@
 // before the job is sent to it. Every real verdict that comes back is then used to measure
 // and correct the prediction (learn), so the numbers follow that GPT, not a general checklist.
 import { norm, has, titleTier, placeHit, phraseIn, prescreen, SPONSOR_NO, SPONSOR_YES, yearsRequired } from './score.js';
+import { ageJob, rememberJobs } from './vacancy.js';
 
 const str = (v) => (v == null ? '' : String(v).trim());
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
@@ -564,9 +565,10 @@ export function forecast(c) {
 
 // Bumped whenever the way rules are run or measured changes, so stored predictions and
 // accuracy figures made by an older version are worked out again after an update.
-export const ENGINE_REV = 6;
+export const ENGINE_REV = 7;
 export function refresh(c) {
   if (!c?.model || c.engineRev === ENGINE_REV) return false;
+  rememberJobs(c);
   learn(c);
   rescore(c);
   c.engineRev = ENGINE_REV;
@@ -697,6 +699,23 @@ export function screenJob(job, client) {
 }
 
 // Re-scores everything still waiting for a verdict, after the profile, the model or the correction changed.
-export function rescore(c) {
-  for (const j of c.jobs || []) if (j.status === 'captured' || j.status === 'sent') j.screen = screenJob(j, c);
+// Every job still waiting is given the age it has now first: a job keeps getting older while it waits.
+export function rescore(c, now = Date.now()) {
+  for (const j of c.jobs || []) if (j.status === 'captured' || j.status === 'sent') { ageJob(c, j, now); j.screen = screenJob(j, c); }
+}
+
+// The same, cheaply, for a timer: jobs are only scored again when their age has changed. Returns
+// true when a score or a verdict changed, which is when the list on screen needs drawing again.
+export function ageWaiting(c, now = Date.now()) {
+  let changed = false;
+  for (const j of c.jobs || []) {
+    if (j.status !== 'captured' && j.status !== 'sent') continue;
+    const before = j.postedHours, note = j.ageNote;
+    ageJob(c, j, now);
+    if (j.postedHours === before && j.ageNote === note && j.screen) continue;
+    const s = screenJob(j, c);
+    if (!j.screen || s.score !== j.screen.score || s.verdict !== j.screen.verdict || s.gpt?.verdict !== j.screen.gpt?.verdict) changed = true;
+    j.screen = s;
+  }
+  return changed;
 }

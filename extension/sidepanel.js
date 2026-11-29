@@ -7,7 +7,7 @@ import { extractJob } from './lib/extract.js';
 import { emptySync, newToken, museSetupMessage, baseUrl } from './lib/sync.js';
 import { applyParts, runSync } from './lib/apply.js';
 import { startSweep, sweepRunning, sweepStep, badDescription } from './lib/sweep.js';
-import { screenJob, rescore, exportModel, modelAsk, drifting, overfit, refresh } from './lib/gptmodel.js';
+import { screenJob, rescore, exportModel, modelAsk, drifting, overfit, refresh, ageWaiting } from './lib/gptmodel.js';
 
 const inExtension = typeof chrome !== 'undefined' && !!chrome.tabs;
 const BATCH = 6;
@@ -290,6 +290,7 @@ function nextBatch(c) {
 }
 
 function copyVetBatch(c) {
+  ageWaiting(c); // pick the batch on the ages the jobs have now
   const batch = nextBatch(c);
   if (!batch.length) return toast('Nothing waiting for vetting', true);
   // The same prompt also asks the GPT how it scores (or to correct its rules) when that is due.
@@ -607,7 +608,11 @@ function renderSearches(c, pb, stats) {
 function jobCard(c, j) {
   const set = (status) => () => { j.status = status; commit(); };
   const href = safeUrl(j.url);
-  const meta = [j.company, j.location, j.postedText, j.listedDays ? `listing about ${Math.round(j.listedDays)} days old` : '', j.applicants].filter(Boolean).join(' · ');
+  // LinkedIn's label is from when the job was found; a job that has been waiting says how old it is now.
+  const waited = j.capturedAt ? (Date.now() - j.capturedAt) / 3.6e6 : 0;
+  const waiting = j.status === 'captured' || j.status === 'sent';
+  const ageNow = waiting && waited >= 3 && j.postedHours != null ? `now ${j.postedHours < 36 ? j.postedHours + ' hours' : Math.round(j.postedHours / 24) + ' days'} old` : '';
+  const meta = [j.company, j.location, j.postedText && waited >= 3 ? j.postedText + ' when found' : j.postedText, j.ageShort || ageNow, j.applicants].filter(Boolean).join(' · ');
   const statusLabel = { captured: 'To vet', sent: 'Sent to GPT', approved: 'Approved', maybe: 'Maybe', rejected: 'Rejected', applied: 'Applied' }[j.status];
   return el('article', { class: 'card job ' + j.status },
     el('div', { class: 'row top' },
@@ -747,11 +752,13 @@ load().then((state) => {
   S.sync = { ...emptySync(), ...(S.sync || {}) };
   if (!cur()) S.activeId = S.clients[0]?.id || null;
   if (!S.clients.length) V.screen = 'clients';
-  if (S.clients.map(refresh).some(Boolean)) save(S);
+  // Ages move on while the panel is closed: waiting jobs are given the age they have now.
+  if ([...S.clients.map(refresh), ...S.clients.map((c) => ageWaiting(c))].some(Boolean)) save(S);
   render();
   // While this panel is open it does the syncing; the background worker takes over when it closes.
   doSync(false);
   pumpSweep(); // continue a sweep that was running when the panel was last closed
   // Check for brain commands every 30 seconds, whether or not the window is in front.
-  setInterval(() => doSync(false), 30000);
+  // Waiting jobs keep getting older; the list is drawn again only when that changes a score or verdict.
+  setInterval(() => { if (S.clients.map((c) => ageWaiting(c)).some(Boolean)) commit(); doSync(false); }, 30000);
 });

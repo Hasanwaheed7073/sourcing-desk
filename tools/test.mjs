@@ -5,7 +5,8 @@ import { prescreen, parsePosted, canonicalUrl, findDuplicate, yearsRequired, tit
 import { buildPlaybook, searchStats } from '../extension/lib/playbook.js';
 import { intakePrompt, vetPrompt, refinePrompt, brainBrief, scoringPrompt, correctionPrompt } from '../extension/lib/prompts.js';
 import { newClient } from '../extension/lib/store.js';
-import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals, modelAsk, drifting, overfit, learn, refresh, ruleUse, ENGINE_REV } from '../extension/lib/gptmodel.js';
+import { normalizeModel, exportModel, gptScore, screenJob, calibrate, salaryRange, signals, modelAsk, drifting, overfit, learn, refresh, ruleUse, ENGINE_REV, ageWaiting } from '../extension/lib/gptmodel.js';
+import { vacancyKey, advertisedSince, remember, recall, trueAge, isOld, pruneMemory } from '../extension/lib/vacancy.js';
 import { applyParts } from '../extension/lib/apply.js';
 import { snapshot } from '../extension/lib/sync.js';
 import { startSweep, sweepStep, sweepSummary, pace, noteListingIds, listingAgeDays, applyListingAge } from '../extension/lib/sweep.js';
@@ -998,6 +999,135 @@ await test('the age of a LinkedIn listing is read from its number, not from its 
     hard_blockers: [{ label: 'vacancy older than 24 hours', when: 'posted_over_hours:24' }] } });
   assert.deepEqual(gptScore(waiting, strict, c.profile).blocked, ['vacancy older than 24 hours']);
   assert.deepEqual(gptScore(c.jobs.at(-1), strict, c.profile).blocked, []);
+});
+
+// ---------- vacancies re-listed under a new number, and jobs that wait ----------
+await test('one vacancy is recognised under different listings and spellings', () => {
+  const k = (company, title, location) => vacancyKey({ company, title, location });
+  assert.equal(k('Costain Group PLC', 'Site Engineer', 'Greater Manchester (On-site)'), k('Costain', 'Site Engineer', 'Manchester Area, United Kingdom'));
+  assert.equal(k('WSP in the UK & Ireland', 'Assistant Project Manager (PMO)', 'Cardiff (Hybrid)'), k('WSP', 'Assistant Project Manager (PMO)', 'Cardiff'));
+  assert.equal(k('City Firm', 'Site Engineer', 'City Of London'), k('City Firm', 'Site Engineer', 'London'));
+  assert.notEqual(k('Tilbury Douglas', 'Site Engineer (13572)', 'Birmingham'), k('Tilbury Douglas', 'Site Engineer (12639)', 'Birmingham'), 'a reference number keeps two vacancies apart');
+  assert.notEqual(k('Kier Group', 'Site Engineer', 'Twyford'), k('Kier Group', 'Site Engineer', 'Leeds'));
+  assert.equal(k('', 'Site Engineer', 'Leeds'), '', 'no employer, no key');
+});
+
+await test('dates the GPT found for the original advert are read from its verdicts', () => {
+  const at = Date.UTC(2026, 10, 28, 2, 0);
+  const d = (text) => { const ms = advertisedSince(text, at); return ms == null ? null : new Date(ms).toISOString().slice(0, 10); };
+  assert.equal(d('Meets 7 of 8 requirements. However, the original listing was published on 25 November, approximately three days ago, outside the 24 hour window.'), '2026-11-25');
+  assert.equal(d('The matching vacancy was advertised on 12 November 2026, despite LinkedIn reporting 2 hours ago.'), '2026-11-12');
+  assert.equal(d('The official employer ATS shows a posting date of 26 November 2026, outside the permitted window.'), '2026-11-26');
+  assert.equal(d('An identical advertisement was indexed three weeks ago.'), '2026-11-07');
+  assert.equal(d('An identical hospital vacancy was indexed approximately two weeks ago.'), '2026-11-14');
+  assert.equal(d('The careers page confirms an active vacancy closing 30 December.'), null, 'a closing date is not an advert date');
+  assert.equal(d('A previous advertisement for this position had an October 2026 deadline.'), null, 'no day, no date');
+  assert.equal(d('LinkedIn reports 6 hours ago with fewer than 25 applicants.'), null);
+  assert.equal(d('The programme starts on 1 September 2027.'), null);
+});
+
+await test('a vacancy seen more than a day ago is old, whatever listing it comes back under', () => {
+  const now = Date.UTC(2026, 10, 29, 9), H = 36e5;
+  const make = () => { const c = newClient('Memory'); c.profile = civil; noteListingIds(c, [4500000000], now); return c; };
+  const before = { title: 'Graduate Quantity Surveyor', company: 'Board Ltd', location: 'Kilmarnock (On-site)' };
+  const today = { title: 'Graduate Quantity Surveyor', company: 'Board', location: 'Kilmarnock', url: 'https://www.linkedin.com/jobs/view/4499900000/', postedText: '2 hours ago' };
+  // Seen yesterday morning under another, older listing; back today under a brand-new one labelled "2 hours ago".
+  let c = make();
+  remember(c, before, 4495000000, now - 26.4 * H);
+  let age = trueAge(c, today, now);
+  assert.deepEqual([age.from, Math.round(age.hours), isOld(age)], ['seen', 26, true]);
+  assert.equal(age.note, 'this tool first saw the same vacancy 26 hours ago, under an older LinkedIn listing');
+  assert.equal(age.short, 're-listed: first seen 26 hours ago');
+  // Seen six hours ago: still within the day, so still fresh.
+  c = make();
+  remember(c, before, 4499000000, now - 6 * H);
+  assert.equal(isOld(trueAge(c, today, now)), false);
+  // Seen an hour ago, but under a listing whose number shows it is five days old: old too.
+  c = make();
+  remember(c, before, 4480000000, now - H);
+  age = trueAge(c, today, now);
+  assert.deepEqual([age.from, isOld(age), age.note], ['seen', true, 'an older LinkedIn listing of the same vacancy was created about 5 days ago']);
+  // The same title from the same employer in another town is another vacancy.
+  c = make();
+  remember(c, { ...before, location: 'Glasgow' }, 4495000000, now - 26 * H);
+  assert.equal(isOld(trueAge(c, today, now)), false);
+  // The memory forgets what it has not seen for three weeks.
+  c = make();
+  remember(c, before, 4495000000, now - 30 * 24 * H);
+  remember(c, { ...before, title: 'Estimator' }, 4495000001, now - 2 * 24 * H);
+  pruneMemory(c, now);
+  assert.deepEqual(Object.keys(c.vacancies), ['board|estimator|kilmarnock']);
+});
+
+await test('a date the GPT gave in a verdict catches the vacancy when it comes back', () => {
+  const c = newClient('Dates');
+  c.profile = civil;
+  const when = new Date(Date.now() - 10 * 864e5);
+  const said = `${when.getUTCDate()} ${when.toLocaleString('en-GB', { month: 'long', timeZone: 'UTC' })} ${when.getUTCFullYear()}`;
+  const job = { id: 'v1', jid: 'J1', title: 'Estimator', company: 'Alliance Co', location: 'Peterborough', url: 'https://www.linkedin.com/jobs/view/4495329251/', postedText: '2 hours ago',
+    capturedAt: Date.now(), status: 'sent', description: siteJd + ' ' + siteJd };
+  c.jobs.push(job);
+  applyParts(c, { vet: [{ id: 'J1', verdict: 'skip', fit_score: 75, reason: `Meets 5 of 6. However, the matching vacancy was advertised on ${said}, despite LinkedIn reporting 2 hours ago.` }] });
+  assert.equal(new Date(recall(c, job).g * 6e4).toISOString().slice(0, 10), when.toISOString().slice(0, 10));
+  const back = { title: 'Estimator', company: 'Alliance', location: 'Peterborough', url: 'https://www.linkedin.com/jobs/view/4499999999/', postedText: '1 hour ago' };
+  const age = trueAge(c, back);
+  assert.deepEqual([age.from, isOld(age)], ['gpt', true]);
+  assert.match(age.note, /^the client's GPT found it advertised on \d{1,2} [A-Z][a-z]{2}$/);
+});
+
+await test('a job waiting for a verdict keeps getting older', () => {
+  const c = newClient('Clock');
+  c.profile = civil;
+  c.model = normalizeModel({ scoring_model: { factors: [{ name: 'Title', weight: 100, levels: [{ label: 'target', percent: 100, when: 'core_title' }] }],
+    hard_blockers: [{ label: 'vacancy older than 24 hours', when: 'posted_over_hours:24' }] } });
+  const now = Date.now(), H = 36e5;
+  const j = { id: 'a1', jid: 'J1', title: 'Site Engineer', company: 'Co', location: 'London', postedText: '3 hours ago', postedHours: 3, url: 'https://x.com/a1',
+    description: siteJd + ' ' + siteJd, capturedAt: now - 20 * H, status: 'captured' };
+  j.screen = screenJob(j, c);
+  c.jobs.push(j);
+  assert.equal(ageWaiting(c, now), false, 'older, but nothing the GPT would see differently yet');
+  assert.equal(j.postedHours, 23);
+  assert.equal(ageWaiting(c, now + 2 * H), true);
+  assert.deepEqual([j.postedHours, j.screen.verdict, j.screen.gpt.blocked], [25, 'skip', true]);
+  assert.match(vetPrompt(c, [j], null), /Posted: 3 hours ago \(LinkedIn's label when this tool found it 20 hours ago\)/);
+  // A sweep does not spend requests repairing a waiting job that has become too old.
+  const stale = { ...j, id: 'a2', jid: 'J2', company: 'Old Co', url: 'https://www.linkedin.com/jobs/view/4400000001/', description: '', capturedAt: now - 50 * H };
+  const fresh = { ...j, id: 'a3', jid: 'J3', company: 'New Co', url: 'https://www.linkedin.com/jobs/view/4400000002/', description: '', capturedAt: now - H };
+  delete stale.postedBase; delete fresh.postedBase;
+  c.jobs.push(stale, fresh);
+  assert.deepEqual(startSweep(c).repair, ['a3']);
+  assert.deepEqual([stale.screen.verdict, fresh.screen.verdict], ['skip', 'vet']);
+  assert.equal(snapshot({ clients: [c] })[0].jobs.find((x) => x.jid === 'J2').postedHours, 53);
+});
+
+await test('a sweep drops a vacancy it saw yesterday under another listing', async () => {
+  pace.scale = 0;
+  const c = newClient('Repeat');
+  c.profile = civil;
+  noteListingIds(c, [4495857294]);
+  // Yesterday's sweep saw this one and did not take it (too many others ranked above it).
+  remember(c, { title: 'Site Engineer', company: 'Repost Ltd', location: 'London' }, 4495800000, Date.now() - 26 * 36e5);
+  const cards = [{ id: '4495857000', title: 'Site Engineer', company: 'Repost', location: 'London', postedText: '1 hour ago' },
+    { id: '4495857100', title: 'Site Engineer', company: 'Fresh Co', location: 'London', postedText: '1 hour ago' }];
+  const listeners = new Set();
+  globalThis.chrome = {
+    tabs: { create: async () => ({ id: 7 }), get: async () => ({ id: 7 }), remove: async () => {},
+      update: async () => { queueMicrotask(() => [...listeners].forEach((l) => l(7, { status: 'complete' }))); },
+      onUpdated: { addListener: (l) => listeners.add(l), removeListener: (l) => listeners.delete(l) } },
+    scripting: { executeScript: async ({ func }) => [{ result: func.name === 'extractCards' ? { cards, signedOut: false, place: 'United Kingdom' } : null }] },
+  };
+  const realFetch = globalThis.fetch;
+  let reads = 0;
+  globalThis.fetch = async () => { reads++; return { ok: true, status: 200, text: async () => `<div class="show-more-less-html__markup">${siteJd} ${siteJd}</div>` }; };
+  try {
+    startSweep(c);
+    for (let i = 0; i < 10 && c.sweep.status === 'running'; i++) await sweepStep(c, 5000);
+  } finally { globalThis.fetch = realFetch; delete globalThis.chrome; pace.scale = 1; }
+  const summary = sweepSummary(c);
+  assert.deepEqual([summary.status, summary.results_seen, summary.added_to_queue, summary.vacancies_seen_more_than_a_day_before, summary.vacancies_remembered], ['done', 2, 1, 1, 2]);
+  assert.equal(reads, 1, 'the re-listed one costs no description request');
+  assert.equal(c.jobs[0].company, 'Fresh Co');
+  assert.equal(recall(c, { title: 'Site Engineer', company: 'Repost', location: 'London' }).i, 4495800000, 'the oldest listing number is kept');
 });
 
 console.log(`\n${n} test groups passed`);

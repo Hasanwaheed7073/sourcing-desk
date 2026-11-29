@@ -5,6 +5,7 @@ import { parsePosted, canonicalUrl, findDuplicate } from './score.js';
 import { syncOnce } from './sync.js';
 import { startSweep, sweepRunning, badDescription } from './sweep.js';
 import { normalizeModel, screenJob, learn, rescore } from './gptmodel.js';
+import { ageJob, noteVerdictDates } from './vacancy.js';
 
 const safeUrl = (u) => (/^https?:\/\//i.test(u || '') ? u : '');
 
@@ -54,6 +55,7 @@ export function applyParts(c, parts, by = 'gpt') {
         factors: factorPoints(r.factor_scores ?? r.factors),
       };
       j.vettedAt = now;
+      noteVerdictDates(c, j); // a date the GPT found for the original advert is remembered for when the vacancy comes back
       n++;
     }
     scored = n;
@@ -125,6 +127,7 @@ export function applyCommand(S, m) {
       j.postedHours = parsePosted(j.postedText);
       j.remote = /\bremote\b/i.test(j.location);
       if (findDuplicate(j, c.jobs)) continue;
+      ageJob(c, j);
       c.jobs.push({ ...j, id: 'j' + Date.now().toString(36) + n, jid: 'J' + c.seq++, applicants: '', searchId: null, source: 'brain',
         capturedAt: Date.now(), screen: screenJob(j, c), status: 'captured' });
       n++;

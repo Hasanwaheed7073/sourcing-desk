@@ -90,7 +90,10 @@ Anyone holding the token can read and change client search data, so treat it lik
 ## Things to know
 
 - The sweep opens up to 14 LinkedIn result pages with your own signed-in account, at a human pace: the first page of each title search, then second and third pages while a search keeps showing results it has not shown before (LinkedIn shows 25 a page; a search over 24 hours often has more than 99). Job descriptions are then read from LinkedIn's public copy of each posting, without your account, one at a time (LinkedIn refuses them when they come faster) and capped at 40 per sweep. Automated browsing is against LinkedIn's terms, so use it with that in mind.
-- **"Posted 2 hours ago" is not the age of the job.** It is when LinkedIn last refreshed the listing. LinkedIn numbers its listings in the order they are created, so the sweep reads the real age from the number: a result labelled as hours old whose listing is more than a day and a half old is dropped, and a job already waiting is marked "listing about N days old" and scored as such. Measured on 2026-11-28 against a client GPT that checks each employer's own site: 24 of 62 results labelled as posted within 24 hours were older than that, and the GPT had rejected every one it traced. The check cannot catch an old vacancy that was given a brand-new listing.
+- **"Posted 2 hours ago" is not the age of the job.** It is when LinkedIn last refreshed the listing. LinkedIn numbers its listings in the order they are created, so the sweep reads the real age from the number: a result labelled as hours old whose listing is more than a day and a half old is dropped, and a job already waiting is marked "listing about N days old" and scored as such. Measured on 2026-11-28 against a client GPT that checks each employer's own site: 24 of 62 results labelled as posted within 24 hours were older than that, and the GPT had rejected every one it traced. The number alone cannot catch an old vacancy that was given a brand-new listing, so the extension also:
+  - **remembers every vacancy it has seen** for three weeks (employer, title and town, read or not, about 250 a sweep). A vacancy it first saw more than a day ago is old, whatever listing it comes back under. This only catches re-listings of vacancies a sweep has come across before, so it gets better with every day of sweeps.
+  - **remembers the dates the GPT finds.** When a verdict says "the original listing was published on 25 November" or "an identical advertisement was indexed three weeks ago", that date is kept, and the vacancy is dropped if it comes back.
+  - **keeps ageing the jobs that wait.** "3 hours ago" was LinkedIn's label when a job was found. A job still unvetted the next day is shown as "3 hours ago when found · now 25 hours old" and scored at that age, so it no longer takes a vetting slot from that GPT's 24-hour rule. The vetting prompt tells the GPT when the label was read.
 - Capturing by hand always works: on any job page press **Alt+Shift+C** (or **Capture this tab**).
 - The extension never sends anything to the GPT by itself. You copy the prompt and paste the reply.
 
@@ -112,5 +115,6 @@ Where things live:
 - `extension/lib/gptmodel.js` reads the GPT's scoring model, runs it, and learns from real verdicts.
 - `extension/lib/prompts.js` holds every prompt that is copied into a GPT.
 - `extension/lib/sweep.js` is the automatic LinkedIn sweep.
+- `extension/lib/vacancy.js` works out how old a vacancy really is: listing numbers, the memory of vacancies seen, dates the GPT found, and the time a job has waited.
 - `extension/lib/score.js` is the general checklist used until a client has a scoring model.
 - `connector/src/index.js` is the brain connector (a stateless MCP server on a Cloudflare Durable Object).
