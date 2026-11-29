@@ -145,14 +145,17 @@ export function trueAge(c, job, now = Date.now()) {
   const id = Number(linkedInId(job.url)) || 0;
   let best = null;
   const take = (hours, from, note, short) => { if (Number.isFinite(hours) && hours >= 0 && (!best || hours > best.hours + 0.5)) best = { hours, from, note, short }; };
-  take(labelHours(job, now), 'label', '', '');
+  const label = labelHours(job, now);
+  take(label, 'label', '', '');
   const days = listingAgeDays(c, id);
   if (days != null && days >= STALE_DAYS) take(days * 24, 'listing', `by its listing number, this listing was created about ${Math.round(days)} days ago`, `listing about ${Math.round(days)} days old`);
   const e = recall(c, job);
   if (e) {
     const older = e.i > 0 && id > 0 && e.i < id;
     const seen = (now - e.f * 6e4) / 3.6e6;
-    if (seen >= 1) take(seen, 'seen', older ? `this tool saw the same vacancy before, under an older LinkedIn listing: it has been on LinkedIn for at least ${span(seen)}` : `this tool saw this listing before: it has been on LinkedIn for at least ${span(seen)}`,
+    // For the same listing, what was seen only counts when it says clearly more than the label does now:
+    // LinkedIn rounds its labels to the hour, so "5 hours ago" and later "6 hours ago" are the same moment.
+    if (seen >= 1 && (older || label == null || seen >= label + 3)) take(seen, 'seen', older ? `this tool saw the same vacancy before, under an older LinkedIn listing: it has been on LinkedIn for at least ${span(seen)}` : `this tool saw this listing before: it has been on LinkedIn for at least ${span(seen)}`,
       older ? `re-listed: at least ${span(seen)} old` : `seen before: at least ${span(seen)} old`);
     const d = older ? listingAgeDays(c, e.i) : null;
     if (d != null && d >= STALE_DAYS) take(d * 24, 'seen', `an older LinkedIn listing of the same vacancy was created about ${Math.round(d)} days ago`, `re-listed: older listing about ${Math.round(d)} days old`);

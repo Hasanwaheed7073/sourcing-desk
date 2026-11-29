@@ -1057,6 +1057,12 @@ await test('a vacancy seen more than a day ago is old, whatever listing it comes
   c = make();
   remember(c, { ...before, postedText: '10 hours ago' }, 4499900000, now - 6 * H);
   assert.deepEqual([Math.round(trueAge(c, today, now).hours), isOld(trueAge(c, today, now))], [16, false]);
+  // The same listing seen again a little later: LinkedIn's rounding to the hour is not news.
+  c = make();
+  const same = { ...today, url: 'https://www.linkedin.com/jobs/view/4499950000/' };
+  remember(c, { ...before, postedText: '5 hours ago' }, 4499950000, now - 0.3 * H);
+  remember(c, { ...before, postedText: '6 hours ago' }, 4499950000, now);
+  assert.deepEqual([trueAge(c, { ...same, postedText: '5 hours ago', capturedAt: now - 0.3 * H }, now).from, trueAge(c, { ...same, postedText: '5 hours ago', capturedAt: now - 0.3 * H }, now).note], ['label', '']);
   // Labelled "20 hours ago" when seen six hours ago: on LinkedIn for at least 26 hours, so old.
   c = make();
   remember(c, { ...before, postedText: '20 hours ago' }, 4499900000, now - 6 * H);
